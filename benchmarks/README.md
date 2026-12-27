@@ -6,10 +6,15 @@ Benchmark infrastructure for evaluating ChunkDB's performance across different c
 
 | Benchmark | What it tests | Runner script |
 |---|---|---|
+| **Persistent database & HTAP comparison** | ChunkDB fixed and adaptive, DuckDB, SQLite and PostgreSQL on the same UCI traces. Scheduled reads and writes, committed versions, queueing, restart and space. | [Run or verify](comparison/README.md) · [Results and limits](../docs/confronto-htap-2026-12-23.md) |
 | **Parametric sweep** | 1000 combinations of `chunk_rows`, `hash_buckets`, `range_dim_size` on a 1M-row dataset | `run_parametric.sh` |
 | **Column scaling** | Performance vs number of columns selected (1 to 127), with 128 columns in 4 groups | `run_scaling.sh` |
 | **Column groups** | Parametric sweep on a wide (128-col, 4-group) table to measure vertical join overhead | `run_colgroups.sh` |
 | **Decisive layout test** | Fixed vs adaptive grid vs sorted Parquet under uniform/Zipf data and ordered/UUID IDs | Run directly (see below) |
+| **Hybrid grid** | Dense arrays, local B-trees, sorted offsets and bitmap rank on identical coordinates, with early vs late conversion for writes | [Method and measurements](../docs/hybrid-grid.md) |
+| **Telemetry replay** | Compact vs temporarily dense blocks under the same memory budget, using real hydraulic sensor measurements | [Method and measurements](../docs/telemetry-replay.md) |
+| **Telemetry history** | Alarm windows on the compact grid, indexed binary files, native DuckDB and Parquet | [Method and measurements](../docs/telemetry-history.md) |
+| **HTAP** | Concurrent updates and scans, isolation across rectangles, compaction, direct grid with a WAL and a DuckDB control | [Method and measurements](../docs/htap.md) |
 | **ChunkDB vs DuckDB** | Head-to-head comparison across 8 query patterns with configurable parameters | Run directly (see below) |
 
 ## Quick Start

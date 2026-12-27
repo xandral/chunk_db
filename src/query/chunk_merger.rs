@@ -9,7 +9,7 @@ use crate::storage::ChunkCoordinate;
 use crate::storage::ChunkInfo;
 
 /// Key identifying a row group (same rows, different columns)
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RowKey {
     pub row_bucket: u64,
     pub level: u16,

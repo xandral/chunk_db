@@ -1,0 +1,11 @@
+variante,giro,update_post_compact,delete_post_compact,valore_id1,valore_id1025,wal_byte_trasferimento,somma_dopo_gc,vecchie_senza_lettore,vecchie_durante,vecchie_dopo,vecchie_proiezione,vecchie_riapertura,inserimento_senza_base,righe_dopo_ripristino
+original,1,"[(1, 10)]","[(1, 10)]",0,-1,0,"Err(Io(Os { code: 2, kind: NotFound, message: ""No such file or directory"" }))",0,1,1,0,0,Ok(2),"[(2, 20)]"
+original,2,"[(1, 10)]","[(1, 10)]",1,0,0,"Err(Io(Os { code: 2, kind: NotFound, message: ""No such file or directory"" }))",0,3,3,0,0,Ok(2),"[(2, 20)]"
+original,3,"[(1, 10)]","[(1, 10)]",1,0,0,"Err(Io(Os { code: 2, kind: NotFound, message: ""No such file or directory"" }))",0,9,9,0,0,Ok(2),"[(2, 20)]"
+original,4,"[(1, 10)]","[(1, 10)]",0,-1,0,"Err(Io(Os { code: 2, kind: NotFound, message: ""No such file or directory"" }))",0,8,8,0,0,Ok(2),"[(2, 20)]"
+original,5,"[(1, 10)]","[(1, 10)]",0,-1,0,"Err(Io(Os { code: 2, kind: NotFound, message: ""No such file or directory"" }))",0,9,9,0,0,Ok(2),"[(2, 20)]"
+flush,1,"[(1, 35)]",[],1,-1,0,Ok(35),0,10,10,0,0,Ok(2),"[(2, 20)]"
+flush,2,"[(1, 35)]",[],1,-1,0,Ok(35),0,1,1,0,0,Ok(2),"[(2, 20)]"
+flush,3,"[(1, 35)]",[],1,-1,0,Ok(35),0,7,7,0,0,Ok(2),"[(2, 20)]"
+flush,4,"[(1, 35)]",[],1,-1,0,Ok(35),0,9,9,0,0,Ok(2),"[(2, 20)]"
+flush,5,"[(1, 35)]",[],1,-1,0,Ok(35),0,12,12,0,0,Ok(2),"[(2, 20)]"

@@ -1,5 +1,9 @@
 # Architecture Evolution: from Fixed Grid to Hierarchical Adaptive Grid
 
+> Current design reference: [design.md](design.md), dated 2026-09-05. This
+> document preserves the earlier design and its implementation history; its
+> aspirational guarantees are not a specification of current behavior.
+
 > Original design: 2026-06. Implementation status updated 2026-08-16.
 > Phases 1-3 are now implemented. The measured outcome and the architectural
 > boundary discovered in Phase 3 are documented in

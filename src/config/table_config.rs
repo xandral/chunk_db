@@ -3,7 +3,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use std::sync::Arc;
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableConfig {
     pub name: String,
     pub columns: Vec<ColumnConfig>,
@@ -17,7 +17,7 @@ fn default_row_id_strategy() -> RowIdStrategy {
     RowIdStrategy::Snowflake
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnConfig {
     pub name: String,
     pub data_type: String,
@@ -38,17 +38,17 @@ impl ColumnConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RowIdStrategy {
     /// Auto-generated Snowflake-like IDs
     Snowflake,
-    /// Use single column as row_id (must be numeric)
+    /// Use a single integer or UTF-8 column as the row ID source.
     SingleColumn(String),
     /// Hash multiple columns to generate row_id
     CompositeHash(Vec<String>),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartitioningConfig {
     /// Rows per chunk bucket. With the adaptive grid (max_cell_rows set) this
     /// is the level-0 base cell width in row-id space — make it coarse.
@@ -72,13 +72,13 @@ pub struct PartitioningConfig {
     pub column_groups: Vec<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RangeDimensionConfig {
     pub column: String,
     pub chunk_size: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HashDimensionConfig {
     pub column: String,
     pub num_buckets: u64,
@@ -90,7 +90,7 @@ pub struct HashDimensionConfig {
 ///
 /// Currently only PureHash is implemented. Future strategies may include:
 /// - Counter: Sequential assignment for perfect distribution (requires catalog state)
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub enum HashStrategy {
     /// Pure hash function (xxh3) modulo num_buckets
     /// Stateless, fast, deterministic
@@ -102,7 +102,7 @@ fn default_hash_strategy() -> HashStrategy {
     HashStrategy::PureHash
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub base_path: String,
 }
@@ -122,6 +122,7 @@ impl TableConfig {
         if self.name.is_empty()
             || self.name == "."
             || self.name == ".."
+            || self.name.contains('\0')
             || self.name.contains('/')
             || self.name.contains('\\')
         {
@@ -269,10 +270,21 @@ impl TableConfig {
             }
         }
 
+        if self.partitioning.column_groups.len() == u16::MAX as usize && grouped.len() < names.len() {
+            return Err(crate::ChunkDbError::Config(
+                "implicit column group exceeds maximum number of groups".into(),
+            ));
+        }
+
         match &self.row_id_strategy {
             RowIdStrategy::Snowflake => {}
             RowIdStrategy::SingleColumn(column) => {
-                find_column(column)?;
+                let data_type = find_column(column)?.try_parse_data_type()?;
+                if !data_type.is_integer() && data_type != DataType::Utf8 {
+                    return Err(crate::ChunkDbError::Config(format!(
+                        "row-id column {column:?} must be an integer or Utf8, got {data_type:?}"
+                    )));
+                }
             }
             RowIdStrategy::CompositeHash(columns) => {
                 if columns.is_empty() {
@@ -350,13 +362,7 @@ impl TableConfig {
             let col_name = &pk_cols[0];
             let col_config = self.columns.iter().find(|c| &c.name == col_name).unwrap();
 
-            // Check if it's numeric
-            let is_numeric = matches!(
-                col_config.data_type.to_lowercase().as_str(),
-                "int64" | "uint64" | "int32" | "uint32" | "int16" | "uint16" | "int8" | "uint8"
-            );
-
-            if is_numeric {
+            if col_config.parse_data_type().is_integer() {
                 self.row_id_strategy = RowIdStrategy::SingleColumn(col_name.clone());
             } else {
                 // String or other type, use hash

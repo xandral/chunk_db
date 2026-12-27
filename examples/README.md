@@ -11,6 +11,12 @@ cargo run --example <example_name> --release
 
 ## Examples Overview
 
+### `telemetry.rs`
+
+Repack sensor readings into adaptive Parquet row groups. The optional local
+HTTP service combines a persistent DuckDB hot table with these files.
+See the [telemetry demo and benchmark](../docs/telemetry.md).
+
 ### `playground.rs`
 **Interactive demo and experimentation sandbox**
 

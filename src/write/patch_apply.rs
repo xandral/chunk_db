@@ -1,10 +1,27 @@
-use std::collections::HashSet;
-use arrow::array::{UInt64Array, BooleanArray};
+use arrow::array::{Array, BooleanArray, UInt64Array};
 use arrow::compute;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use std::collections::HashMap;
 
 use super::patch_log::{PatchEntry, PatchOp};
+
+/// Older files inherited nullability from the first input batch. A column
+/// declared nullable can therefore be physically required until its first
+/// null update. Always project changes against the table declaration.
+pub(crate) fn align_schema(batch: RecordBatch, table: &SchemaRef) -> crate::Result<RecordBatch> {
+    let source = batch.schema();
+    let fields = source
+        .fields()
+        .iter()
+        .map(|field| table.field_with_name(field.name()).cloned())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(fields));
+    if source == schema {
+        return Ok(batch);
+    }
+    Ok(RecordBatch::try_new(schema, batch.columns().to_vec())?)
+}
 
 /// Project patch batches onto a chunk's schema before applying them.
 ///
@@ -18,21 +35,27 @@ pub fn project_patches_to_schema(
     patches: &[PatchEntry],
     schema: &SchemaRef,
 ) -> crate::Result<Vec<PatchEntry>> {
-    patches.iter()
+    patches
+        .iter()
         .map(|entry| {
             let op = match &entry.op {
                 PatchOp::Delete(ids) => PatchOp::Delete(ids.clone()),
                 PatchOp::Update(batch) => PatchOp::Update(project_batch(batch, schema)?),
                 PatchOp::Insert(batch) => PatchOp::Insert(project_batch(batch, schema)?),
             };
-            Ok(PatchEntry { tx_id: entry.tx_id, op })
+            Ok(PatchEntry {
+                tx_id: entry.tx_id,
+                op,
+            })
         })
         .collect()
 }
 
 fn project_batch(batch: &RecordBatch, schema: &SchemaRef) -> crate::Result<RecordBatch> {
     let source_schema = batch.schema();
-    let columns: crate::Result<Vec<_>> = schema.fields().iter()
+    let columns: crate::Result<Vec<_>> = schema
+        .fields()
+        .iter()
         .map(|field| {
             let idx = source_schema.index_of(field.name()).map_err(|_| {
                 crate::ChunkDbError::Config(format!(
@@ -46,61 +69,111 @@ fn project_batch(batch: &RecordBatch, schema: &SchemaRef) -> crate::Result<Recor
     Ok(RecordBatch::try_new(schema.clone(), columns?)?)
 }
 
-pub fn apply_patches(mut batch: RecordBatch, patches: &[PatchEntry]) -> crate::Result<RecordBatch> {
-    for patch in patches {
-        match &patch.op {
-            PatchOp::Insert(new_rows) => batch = append_rows(batch, new_rows)?,
-            PatchOp::Update(update_batch) => batch = merge_update(batch, update_batch)?,
-            PatchOp::Delete(row_ids) => batch = filter_out_rows(batch, row_ids)?,
+pub fn apply_patches(batch: RecordBatch, patches: &[PatchEntry]) -> crate::Result<RecordBatch> {
+    apply_tracked(batch, patches, |_| {})
+}
+
+/// Combine consecutive updates and deletes by ID. One pass over a base
+/// replaces all matching rows in place and preserves the order of survivors.
+/// An insert is a barrier: a deleted ID may be reintroduced only by it.
+pub(crate) fn apply_tracked(
+    mut batch: RecordBatch,
+    mut patches: &[PatchEntry],
+    mut on_match: impl FnMut(u64),
+) -> crate::Result<RecordBatch> {
+    while !patches.is_empty() {
+        let end = patches
+            .iter()
+            .position(|p| matches!(p.op, PatchOp::Insert(_)))
+            .unwrap_or(patches.len());
+        if end > 0 {
+            batch = apply_changes(batch, &patches[..end], &mut on_match)?;
         }
+        let Some((insert, remaining)) = patches[end..].split_first() else {
+            break;
+        };
+        if let PatchOp::Insert(rows) = &insert.op {
+            for &id in row_ids(rows)? {
+                on_match(id);
+            }
+            batch = compute::concat_batches(&batch.schema(), &[batch, rows.clone()])?;
+        }
+        patches = remaining;
     }
     Ok(batch)
 }
 
-fn merge_update(base: RecordBatch, update: &RecordBatch) -> crate::Result<RecordBatch> {
-    let base_ids = base.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
-    let update_ids = update.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
+pub(crate) fn row_ids(batch: &RecordBatch) -> crate::Result<&[u64]> {
+    let ids = batch
+        .column(batch.schema().index_of("__row_id")?)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .filter(|ids| ids.null_count() == 0)
+        .ok_or_else(|| {
+            crate::ChunkDbError::Serialization("__row_id must be non-null UInt64".into())
+        })?;
+    Ok(ids.values())
+}
 
-    let base_id_set: HashSet<u64> = (0..base_ids.len()).map(|i| base_ids.value(i)).collect();
-    let update_id_set: HashSet<u64> = (0..update_ids.len())
-        .map(|i| update_ids.value(i))
-        .filter(|id| base_id_set.contains(id))
-        .collect();
-
-    if update_id_set.is_empty() {
-        return Ok(base);
+fn apply_changes(
+    base: RecordBatch,
+    patches: &[PatchEntry],
+    on_match: &mut impl FnMut(u64),
+) -> crate::Result<RecordBatch> {
+    let mut inputs = vec![&base];
+    let mut changes = HashMap::new();
+    for entry in patches {
+        match &entry.op {
+            PatchOp::Update(rows) => {
+                if rows.schema() != base.schema() {
+                    return Err(crate::ChunkDbError::Config(
+                        "update and base schemas differ".into(),
+                    ));
+                }
+                let index = inputs.len();
+                for (offset, &id) in row_ids(rows)?.iter().enumerate() {
+                    // Once removed, a later update must not resurrect the row.
+                    if !matches!(changes.get(&id), Some(None)) {
+                        changes.insert(id, Some((index, offset)));
+                    }
+                }
+                inputs.push(rows);
+            }
+            PatchOp::Delete(ids) => {
+                for &id in ids {
+                    changes.insert(id, None);
+                }
+            }
+            PatchOp::Insert(_) => unreachable!("insert is handled at the batch boundary"),
+        }
     }
 
-    // Remove rows from base that will be replaced
-    let keep_mask: BooleanArray = (0..base_ids.len())
-        .map(|i| Some(!update_id_set.contains(&base_ids.value(i))))
-        .collect();
-    let filtered_base = filter_batch(&base, &keep_mask)?;
-
-    // Keep only update rows that exist in base
-    let update_mask: BooleanArray = (0..update_ids.len())
-        .map(|i| Some(update_id_set.contains(&update_ids.value(i))))
-        .collect();
-    let filtered_update = filter_batch(update, &update_mask)?;
-
-    Ok(compute::concat_batches(&base.schema(), &[filtered_base, filtered_update])?)
-}
-
-fn filter_out_rows(batch: RecordBatch, row_ids: &[u64]) -> crate::Result<RecordBatch> {
-    let id_set: HashSet<u64> = row_ids.iter().copied().collect();
-    let base_ids = batch.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
-    let mask: BooleanArray = (0..base_ids.len())
-        .map(|i| Some(!id_set.contains(&base_ids.value(i))))
-        .collect();
-    filter_batch(&batch, &mask)
-}
-
-fn append_rows(base: RecordBatch, new_rows: &RecordBatch) -> crate::Result<RecordBatch> {
-    Ok(compute::concat_batches(&base.schema(), &[base, new_rows.clone()])?)
+    let mut indices = None;
+    for (offset, id) in row_ids(&base)?.iter().enumerate() {
+        if let Some(replacement) = changes.get(id) {
+            on_match(*id);
+            let output = indices.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(base.num_rows());
+                v.extend((0..offset).map(|i| (0, i)));
+                v
+            });
+            if let Some(row) = replacement {
+                output.push(*row);
+            }
+        } else if let Some(output) = &mut indices {
+            output.push((0, offset));
+        }
+    }
+    match indices {
+        Some(indices) => Ok(compute::interleave_record_batch(&inputs, &indices)?),
+        None => Ok(base),
+    }
 }
 
 pub(crate) fn filter_batch(batch: &RecordBatch, mask: &BooleanArray) -> crate::Result<RecordBatch> {
-    let filtered_columns: crate::Result<Vec<_>> = batch.columns().iter()
+    let filtered_columns: crate::Result<Vec<_>> = batch
+        .columns()
+        .iter()
         .map(|col| Ok(compute::filter(col, mask)?))
         .collect();
     Ok(RecordBatch::try_new(batch.schema(), filtered_columns?)?)

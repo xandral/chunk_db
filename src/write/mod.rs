@@ -13,3 +13,6 @@ pub use stream_insert::{StreamInserter, StreamConfig};
 pub use compaction::{Compactor, CompactionResult};
 pub use auto_compaction::{AutoCompactionConfig, CompactionHandle};
 
+
+#[cfg(test)]
+pub(crate) mod crash_tests;

@@ -7,8 +7,8 @@ use std::sync::Arc;
 #[tokio::test]
 async fn test_comprehensive_scenarios() {
     // Setup: Create database with various chunk configurations
-    let db_path = "/tmp/test_comprehensive";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -270,8 +270,8 @@ async fn test_comprehensive_scenarios() {
 /// Test negative timestamp handling (FIX #1: negative PK row bucket pruning)
 #[tokio::test]
 async fn test_negative_timestamps() {
-    let db_path = "/tmp/test_negative_ts";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -309,8 +309,8 @@ async fn test_negative_timestamps() {
 /// Test column groups with vertical join
 #[tokio::test]
 async fn test_column_groups() {
-    let db_path = "/tmp/test_col_groups";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -381,8 +381,8 @@ async fn test_column_groups() {
 /// Test delete_rows and update_rows with patch log integration
 #[tokio::test]
 async fn test_patch_integration() {
-    let db_path = "/tmp/test_patch_integration";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -460,8 +460,8 @@ async fn test_patch_integration() {
 /// Test StreamInserter with automatic buffering and flushing
 #[tokio::test]
 async fn test_stream_inserter() {
-    let db_path = "/tmp/test_stream_insert";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -502,8 +502,8 @@ async fn test_stream_inserter() {
 /// Test auto-compaction background task lifecycle
 #[tokio::test]
 async fn test_auto_compaction_lifecycle() {
-    let db_path = "/tmp/test_auto_compact";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -538,8 +538,8 @@ async fn test_auto_compaction_lifecycle() {
 /// Test that compaction bakes patches into parquet files and clears the patch log
 #[tokio::test]
 async fn test_compaction_bakes_patches() {
-    let db_path = "/tmp/test_compact_bake";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -590,8 +590,8 @@ async fn test_compaction_bakes_patches() {
 /// Test snapshot isolation: a query started before a delete should NOT see the delete
 #[tokio::test]
 async fn test_snapshot_isolation() {
-    let db_path = "/tmp/test_snapshot_iso";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -633,8 +633,8 @@ async fn test_snapshot_isolation() {
 /// Test that cache is populated and reused across queries
 #[tokio::test]
 async fn test_cache_hit_across_queries() {
-    let db_path = "/tmp/test_cache_hit";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 
@@ -679,8 +679,8 @@ async fn test_cache_hit_across_queries() {
 /// Test that compaction preserves patches added after compact_tx
 #[tokio::test]
 async fn test_compaction_preserves_newer_patches() {
-    let db_path = "/tmp/test_compact_preserve";
-    std::fs::remove_dir_all(db_path).ok();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().to_str().unwrap();
 
     let mut db = ChunkDb::open(db_path).unwrap();
 

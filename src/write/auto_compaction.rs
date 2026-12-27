@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -23,6 +23,7 @@ pub struct CompactionHandle {
     shutdown: Arc<AtomicBool>,
     trigger: Arc<Notify>,
     join_handle: tokio::task::JoinHandle<()>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl CompactionHandle {
@@ -31,7 +32,26 @@ impl CompactionHandle {
         trigger: Arc<Notify>,
         join_handle: tokio::task::JoinHandle<()>,
     ) -> Self {
-        Self { shutdown, trigger, join_handle }
+        Self::with_status(shutdown, trigger, join_handle, Arc::new(Mutex::new(None)))
+    }
+
+    pub(crate) fn with_status(
+        shutdown: Arc<AtomicBool>,
+        trigger: Arc<Notify>,
+        join_handle: tokio::task::JoinHandle<()>,
+        last_error: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            shutdown,
+            trigger,
+            join_handle,
+            last_error,
+        }
+    }
+
+    /// Failure of the most recent attempt. A successful retry clears it.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
     }
 
     pub fn trigger_now(&self) {

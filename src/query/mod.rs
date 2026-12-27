@@ -1,3 +1,4 @@
+mod aggregate;
 pub mod chunk_merger;
 pub mod pruning;
 pub mod filter;

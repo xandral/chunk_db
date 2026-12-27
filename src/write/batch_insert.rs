@@ -6,7 +6,7 @@ use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Field, Int16Type, Int32Type, Int8Type, Schema,
     UInt16Type, UInt32Type, UInt8Type,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -22,11 +22,14 @@ use crate::query::chunk_merger::{vertical_join, RowKey};
 use crate::storage::{
     chunk_path, write_table_parquet, CellCoordinate, ChunkCache, ChunkCoordinate,
 };
-use crate::write::patch_apply::{apply_patches, filter_batch, project_patches_to_schema};
+use crate::write::patch_apply::{apply_patches, filter_batch, project_patches_to_schema, row_ids as batch_ids};
 use crate::write::patch_log::{PatchLog, PatchOp};
-use crate::Result;
+use crate::{ChunkDbError, Result};
+use crate::write::{CompactionResult, Compactor};
+use crate::config::table_config::RowIdStrategy;
+use parquet::arrow::ProjectionMask;
 use arrow::array::RecordBatch;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 
 /// Groups rows by their chunk coordinates
 struct ChunkGrouper {
@@ -137,37 +140,68 @@ impl BatchInserter {
 
     /// Insert a batch of data
     ///
-    /// The batch should include a `__row_id` column (UInt64) for row identification.
-    /// If not present, sequential IDs starting from 0 will be assigned.
+    /// The configured identity is derived when omitted. A later insert may
+    /// replace an existing ID in the same leaf. Moving an ID requires a delete.
     pub fn insert(&self, batch: &RecordBatch) -> Result<u64> {
-        // Merge-on-write is a read-modify-write operation. Serialize it per
-        // table until the catalog offers a coordinate-level compare-and-swap.
         let _write_guard = self.write_lock.lock().unwrap();
-        let version = self.catalog.next_transaction_id()?;
+        let (prepared, floor) = self.prepare_batch(batch, false)?;
+        self.flush_hot_locked()?;
+        self.insert_locked(&prepared, &[], floor)
+    }
+
+    fn insert_locked(
+        &self,
+        batch: &RecordBatch,
+        retired: &[(Vec<u8>, u64)],
+        row_id_floor: Option<u64>,
+    ) -> Result<u64> {
+        let table = &self.config.name;
+        let row_ids = batch_ids(batch)?;
+        // A pending update/delete belongs to the previous incarnation of an
+        // ID. Materialize affected buckets before a base rewrite or split.
+        let router = self.level_map.routing();
+        let buckets: HashSet<_> = row_ids.iter().map(|&id| router.route(id)).collect();
+        drop(router);
+        if buckets
+            .iter()
+            .any(|&(level, bucket)| self.patch_log.has_patches(&patch_key(table, level, bucket)))
+        {
+            self.compactor().compact_cells(table, Some(&buckets))?;
+        }
+
+        // If additional axes exist, an upsert must find the same leaf. An
+        // ID cannot occur in two hash/range partitions at the same time.
+        let existing = if !self.config.partitioning.hash_dimensions.is_empty()
+            || !self.config.partitioning.range_dimensions.is_empty()
+        {
+            self.existing_rows(row_ids)?
+        } else {
+            HashMap::new()
+        };
 
         // 1. Calculate chunk coordinates for each row
         let num_rows = batch.num_rows();
         let mut grouper = ChunkGrouper::new();
-
-        // Get or generate row IDs
-        let row_ids = self.get_or_generate_row_ids(batch, num_rows)?;
 
         // Keep raw partition values: the local dimension map may route
         // different cells at different hash/range refinement levels.
         let raw_hashes_per_dimension = self.calculate_raw_hashes(batch)?;
 
         let range_values_per_dimension = self.calculate_range_values(batch)?;
-        let hash_base_buckets: Vec<u64> = self.config.partitioning.hash_dimensions
+        let hash_base_buckets: Vec<u64> = self
+            .config
+            .partitioning
+            .hash_dimensions
             .iter()
             .map(|dimension| dimension.num_buckets)
             .collect();
-        let range_chunk_sizes: Vec<u64> = self.config.partitioning.range_dimensions
+        let range_chunk_sizes: Vec<u64> = self
+            .config
+            .partitioning
+            .range_dimensions
             .iter()
             .map(|dimension| dimension.chunk_size)
             .collect();
-
-        // Update range dimension statistics
-        self.update_range_stats(batch)?;
 
         // Group rows by coordinate (for each column group).
         // The row cell comes from the level map: level 0 by formula unless the
@@ -179,11 +213,13 @@ impl BatchInserter {
             let row_id = row_ids[row_idx];
             let (level, row_bucket_idx) = router.route(row_id);
 
-            let raw_hashes: Vec<u64> = raw_hashes_per_dimension.iter()
+            let raw_hashes: Vec<u64> = raw_hashes_per_dimension
+                .iter()
                 .map(|dimension| dimension[row_idx])
                 .collect();
 
-            let range_values: Vec<i64> = range_values_per_dimension.iter()
+            let range_values: Vec<i64> = range_values_per_dimension
+                .iter()
                 .map(|dimension| dimension[row_idx])
                 .collect();
 
@@ -195,6 +231,15 @@ impl BatchInserter {
                 &range_values,
                 &range_chunk_sizes,
             )?;
+
+            if existing
+                .get(&row_id)
+                .is_some_and(|current| *current != cell)
+            {
+                return Err(ChunkDbError::Config(format!(
+                    "insert moves __row_id {row_id} between cells; use delete_rows + insert"
+                )));
+            }
 
             // Create coordinate for each column group
             for col_group in 0..self.column_mapper.num_groups() {
@@ -211,18 +256,17 @@ impl BatchInserter {
         // Track the largest physical column-group file in every logical cell.
         let mut cell_peak_rows: HashMap<CellCoordinate, usize> = HashMap::new();
 
+        let version = self.catalog.next_transaction_id()?;
+        let mut versions = Vec::with_capacity(grouper.groups.len());
         for (coord, row_indices) in grouper.groups {
             // Get columns for this column group
             let group_columns = self.column_mapper.get_columns_in_group(coord.col_group);
 
             // Build schema for this column group (include __row_id for merging)
-            let mut fields: Vec<Field> = vec![
-                Field::new("__row_id", DataType::UInt64, false),
-            ];
+            let mut fields: Vec<Field> = vec![Field::new("__row_id", DataType::UInt64, false)];
 
-            let mut arrays: Vec<ArrayRef> = vec![
-                Arc::new(self.take_indices(&row_ids, &row_indices)) as ArrayRef,
-            ];
+            let mut arrays: Vec<ArrayRef> =
+                vec![Arc::new(self.take_indices(row_ids, &row_indices)) as ArrayRef];
 
             let batch_schema = batch.schema();
             for col_name in group_columns {
@@ -238,16 +282,29 @@ impl BatchInserter {
             let chunk_batch = RecordBatch::try_new(chunk_schema, arrays)?;
 
             // Merge with existing data if this coordinate already has a chunk
-            let final_batch = if let Some(prev_version) = self.catalog.get_latest_version(&self.config.name, &coord)? {
-                let existing_path = chunk_path(&self.base_path, &self.config.name, &coord, prev_version);
-                if existing_path.exists() {
-                    let existing_batch = Self::read_parquet_file(&existing_path)?;
-                    // Concat then deduplicate by __row_id (keep latest)
-                    let merged = arrow::compute::concat_batches(&existing_batch.schema(), &[existing_batch, chunk_batch])?;
-                    Self::deduplicate_by_row_id(merged)?
-                } else {
-                    chunk_batch
+            let final_batch = if let Some(prev_version) =
+                self.catalog.get_latest_version(&self.config.name, &coord)?
+            {
+                let existing_path =
+                    chunk_path(&self.base_path, &self.config.name, &coord, prev_version);
+                let existing_batch = Self::read_parquet_file(&existing_path)?;
+                let old_rows = existing_batch.num_rows();
+                let merged = arrow::compute::concat_batches(
+                    &chunk_batch.schema(),
+                    &[existing_batch, chunk_batch],
+                )?;
+                let deduped = Self::deduplicate_by_row_id(merged)?;
+                // Only an intentional direct upsert may replace an existing ID.
+                let generated = matches!(self.config.row_id_strategy, RowIdStrategy::Snowflake)
+                    && row_id_floor.is_none();
+                if (generated || !retired.is_empty())
+                    && deduped.num_rows() != old_rows + row_indices.len()
+                {
+                    return Err(ChunkDbError::Serialization(
+                        "generated or buffered row ID already present on disk".into(),
+                    ));
                 }
+                deduped
             } else {
                 chunk_batch
             };
@@ -256,32 +313,47 @@ impl BatchInserter {
             let path = chunk_path(&self.base_path, &self.config.name, &coord, version);
             write_table_parquet(&path, &final_batch, &self.config)?;
 
-            // Update catalog
-            self.catalog.update_version(&self.config.name, &coord, version)?;
-
-            // Merge-on-write rewrote this row cell: a warm cache entry would
-            // serve the pre-insert batch (patch-delta logic only tracks
-            // patches, not new base files).
-            self.chunk_cache.invalidate(&RowKey::from(&coord).cache_key(&self.config.name));
-
             let cell = coord.cell();
+            versions.push((coord, version));
             let peak = cell_peak_rows.entry(cell).or_insert(0);
             *peak = (*peak).max(final_batch.num_rows());
         }
 
-        self.catalog.flush()?;
+        if num_rows > 0 {
+            self.update_range_stats(batch)?;
+        }
+        self.catalog
+            .publish_insert(table, &versions, retired, row_id_floor)?;
+        self.patch_log.retire_materialized(retired);
+        for (coord, _) in &versions {
+            self.chunk_cache
+                .invalidate(&RowKey::from(coord).cache_key(table));
+        }
 
         // 3. Adaptive grid: split every logical cell whose largest physical
         // column-group file overflowed. The chooser evaluates local hash,
         // local range, and global row candidates from the actual data.
         if let Some(max_cell_rows) = self.config.partitioning.max_cell_rows {
-            let mut worklist: Vec<CellCoordinate> = cell_peak_rows.iter()
+            let mut worklist: Vec<CellCoordinate> = cell_peak_rows
+                .iter()
                 .filter(|(_, &rows)| rows as u64 > max_cell_rows)
                 .map(|(cell, _)| cell.clone())
                 .collect();
 
+            // A global row split can invalidate pending local splits. Traverse
+            // both roots and siblings in a stable order independent of HashMap.
+            worklist.sort_unstable();
             while let Some(cell) = worklist.pop() {
-                let children = self.split_adaptive_cell(&cell)?;
+                // Publication is already durable. A maintenance failure must
+                // not turn a committed insert into a retryable write failure.
+                let mut children = match self.split_adaptive_cell(&cell) {
+                    Ok(children) => children,
+                    Err(error) => {
+                        tracing::warn!(%error, ?cell, "adaptive split deferred after insert");
+                        continue;
+                    }
+                };
+                children.sort_unstable();
                 for (child_cell, child_rows) in children {
                     if child_rows as u64 > max_cell_rows {
                         worklist.push(child_cell);
@@ -298,13 +370,40 @@ impl BatchInserter {
     /// Durable (fsynced) and visible to queries on return; materialized to
     /// Parquet later by `flush_hot`.
     pub fn buffer_insert(&self, batch: &RecordBatch) -> Result<u64> {
-        let prepared = self.with_row_id_column(batch)?;
+        let _write_guard = self.write_lock.lock().unwrap();
+        let (prepared, floor) = self.prepare_batch(batch, false)?;
+        let ids = batch_ids(&prepared)?;
+        // Buffered writes are append-only. Otherwise filtering a hot row
+        // independently of its base would change the result of a query.
+        if !matches!(self.config.row_id_strategy, RowIdStrategy::Snowflake)
+            || batch.schema().index_of("__row_id").is_ok()
+        {
+            if !self.existing_rows(ids)?.is_empty() {
+                return Err(ChunkDbError::Config(
+                    "buffered insert would replace an existing ID".into(),
+                ));
+            }
+            let incoming: HashSet<u64> = ids.iter().copied().collect();
+            for entry in self
+                .patch_log
+                .get_patches(&hot_buffer_key(&self.config.name))
+            {
+                if let PatchOp::Insert(hot) = entry.op {
+                    if batch_ids(&hot)?.iter().any(|id| incoming.contains(id)) {
+                        return Err(ChunkDbError::Config("duplicate ID in hot buffer".into()));
+                    }
+                }
+            }
+        }
         let tx_id = self.catalog.next_transaction_id()?;
         self.patch_log.record(
             &hot_buffer_key(&self.config.name),
             tx_id,
             PatchOp::Insert(prepared),
         )?;
+        if let Some(floor) = floor {
+            self.catalog.observe_buffered_row_ids(floor);
+        }
         Ok(tx_id)
     }
 
@@ -314,112 +413,75 @@ impl BatchInserter {
     /// failure mode where the row became invisible to pruning on its new key.
     pub fn update_rows(&self, batch: &RecordBatch) -> Result<u64> {
         let _write_guard = self.write_lock.lock().unwrap();
-        self.validate_row_identity(batch)?;
-        self.validate_update_routing(batch)?;
-
-        let tx_id = self.catalog.next_transaction_id()?;
-        let row_id_idx = batch.schema().index_of("__row_id")?;
-        let row_ids = batch.column(row_id_idx).as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or_else(|| crate::ChunkDbError::Config(
-                "__row_id must be UInt64".to_string(),
-            ))?;
-
+        let (batch, _) = self.prepare_batch(batch, true)?;
+        self.flush_hot_locked()?;
+        self.validate_update_routing(&batch)?;
+        let row_ids = batch_ids(&batch)?;
         let router = self.level_map.routing();
         let mut by_cell: HashMap<(u16, u64), Vec<usize>> = HashMap::new();
-        for index in 0..row_ids.len() {
-            by_cell.entry(router.route(row_ids.value(index)))
-                .or_default()
-                .push(index);
+        for (index, &id) in row_ids.iter().enumerate() {
+            by_cell.entry(router.route(id)).or_default().push(index);
         }
+        let mut ops = Vec::with_capacity(by_cell.len());
         for ((level, bucket), indices) in by_cell {
-            let sub_batch = take_batch_rows(batch, &indices)?;
-            self.patch_log.record(
-                &patch_key(&self.config.name, level, bucket),
-                tx_id,
+            let sub_batch = take_batch_rows(&batch, &indices)?;
+            ops.push((
+                patch_key(&self.config.name, level, bucket),
                 PatchOp::Update(sub_batch),
-            )?;
+            ));
         }
-        drop(router);
+        let tx_id = self.catalog.next_transaction_id()?;
+        self.patch_log.record_batch(tx_id, ops)?;
         Ok(tx_id)
     }
 
-    fn validate_row_identity(&self, batch: &RecordBatch) -> Result<()> {
-        use crate::config::table_config::RowIdStrategy;
-
-        let row_id_idx = batch.schema().index_of("__row_id")?;
-        let row_ids = batch.column(row_id_idx).as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or_else(|| crate::ChunkDbError::Config(
-                "__row_id must be UInt64".to_string(),
-            ))?;
-        match &self.config.row_id_strategy {
-            RowIdStrategy::Snowflake => return Ok(()),
-            RowIdStrategy::SingleColumn(column_name) => {
-                let column_idx = batch.schema().index_of(column_name)?;
-                let column = batch.column(column_idx);
-                for index in 0..batch.num_rows() {
-                    let expected = if let Some(array) = column.as_any().downcast_ref::<UInt64Array>() {
-                        array.value(index)
-                    } else if let Some(array) = column.as_any().downcast_ref::<Int64Array>() {
-                        i64_to_ordered_u64(array.value(index))
-                    } else if let Some(array) = column.as_any().downcast_ref::<UInt32Array>() {
-                        array.value(index) as u64
-                    } else if let Some(array) = column.as_any().downcast_ref::<arrow::array::Int32Array>() {
-                        i64_to_ordered_u64(array.value(index) as i64)
-                    } else if let Some(array) = column.as_any().downcast_ref::<StringArray>() {
-                        HashRegistry::raw_hash_string(array.value(index))
-                    } else {
-                        return Err(crate::ChunkDbError::Config(format!(
-                            "row-id source column '{}' has unsupported update type {:?}",
-                            column_name,
-                            column.data_type()
-                        )));
-                    };
-                    if expected != row_ids.value(index) {
-                        return Err(crate::ChunkDbError::Config(format!(
-                            "update changes row-id source column '{}' for __row_id {}; use delete_rows + insert",
-                            column_name,
-                            row_ids.value(index)
-                        )));
-                    }
-                }
-            }
-            RowIdStrategy::CompositeHash(columns) => {
-                for index in 0..batch.num_rows() {
-                    let expected = composite_row_id(batch, columns, index)?;
-                    if expected != row_ids.value(index) {
-                        return Err(crate::ChunkDbError::Config(format!(
-                            "update changes a CompositeHash row-id source for __row_id {}; use delete_rows + insert",
-                            row_ids.value(index)
-                        )));
-                    }
-                }
-            }
+    pub fn delete_rows(&self, ids: &[u64]) -> Result<u64> {
+        let _write_guard = self.write_lock.lock().unwrap();
+        validate_unique_ids(ids)?;
+        self.flush_hot_locked()?;
+        let existing = self.existing_rows(ids)?;
+        let mut by_cell: HashMap<(u16, u64), Vec<u64>> = HashMap::new();
+        for &id in ids {
+            let cell = existing.get(&id).ok_or_else(|| missing_row(id))?;
+            by_cell
+                .entry((cell.row_level, cell.row_bucket))
+                .or_default()
+                .push(id);
         }
-        Ok(())
+        let ops = by_cell
+            .into_iter()
+            .map(|((level, bucket), ids)| {
+                (
+                    patch_key(&self.config.name, level, bucket),
+                    PatchOp::Delete(ids),
+                )
+            })
+            .collect();
+        let tx_id = self.catalog.next_transaction_id()?;
+        self.patch_log.record_batch(tx_id, ops)?;
+        Ok(tx_id)
     }
 
     fn validate_update_routing(&self, batch: &RecordBatch) -> Result<()> {
-        if self.config.partitioning.hash_dimensions.is_empty()
-            && self.config.partitioning.range_dimensions.is_empty()
-        {
-            return Ok(());
-        }
-
         let row_id_idx = batch.schema().index_of("__row_id")?;
-        let row_ids = batch.column(row_id_idx).as_any()
+        let row_ids = batch
+            .column(row_id_idx)
+            .as_any()
             .downcast_ref::<UInt64Array>()
-            .ok_or_else(|| crate::ChunkDbError::Config(
-                "__row_id must be UInt64".to_string(),
-            ))?;
+            .ok_or_else(|| crate::ChunkDbError::Config("__row_id must be UInt64".to_string()))?;
         let raw_hashes = self.calculate_raw_hashes(batch)?;
         let range_values = self.calculate_range_values(batch)?;
-        let hash_base_buckets: Vec<u64> = self.config.partitioning.hash_dimensions
+        let hash_base_buckets: Vec<u64> = self
+            .config
+            .partitioning
+            .hash_dimensions
             .iter()
             .map(|dimension| dimension.num_buckets)
             .collect();
-        let range_chunk_sizes: Vec<u64> = self.config.partitioning.range_dimensions
+        let range_chunk_sizes: Vec<u64> = self
+            .config
+            .partitioning
+            .range_dimensions
             .iter()
             .map(|dimension| dimension.chunk_size)
             .collect();
@@ -427,15 +489,15 @@ impl BatchInserter {
         let row_router = self.level_map.routing();
         let dimension_router = self.dimension_map.routing();
         let mut desired = HashMap::with_capacity(batch.num_rows());
-        let mut target_ids_by_row_cell: HashMap<(u16, u64), std::collections::HashSet<u64>> =
-            HashMap::new();
         for index in 0..batch.num_rows() {
             let row_id = row_ids.value(index);
             let row_cell = row_router.route(row_id);
-            let raw_hash_row: Vec<_> = raw_hashes.iter()
+            let raw_hash_row: Vec<_> = raw_hashes
+                .iter()
                 .map(|dimension| dimension[index])
                 .collect();
-            let range_row: Vec<_> = range_values.iter()
+            let range_row: Vec<_> = range_values
+                .iter()
                 .map(|dimension| dimension[index])
                 .collect();
             let cell = dimension_router.route(
@@ -446,70 +508,158 @@ impl BatchInserter {
                 &range_row,
                 &range_chunk_sizes,
             )?;
-            if desired.insert(row_id, cell).is_some() {
-                return Err(crate::ChunkDbError::Config(format!(
-                    "update batch contains duplicate __row_id {}", row_id
-                )));
-            }
-            target_ids_by_row_cell.entry(row_cell).or_default().insert(row_id);
-        }
-
-        let mut actual = HashMap::new();
-        for ((level, bucket), target_ids) in target_ids_by_row_cell {
-            let chunks = self.catalog.chunks_for_cell(
-                &self.config.name,
-                level,
-                bucket,
-            )?;
-            // One physical group is sufficient to locate rows. Group zero is
-            // present in every valid logical cell and always carries row IDs.
-            for (coord, version) in chunks.into_iter().filter(|(coord, _)| coord.col_group == 0) {
-                let path = chunk_path(
-                    &self.base_path,
-                    &self.config.name,
-                    &coord,
-                    version,
-                );
-                let stored = Self::read_parquet_file(&path)?;
-                let stored_idx = stored.schema().index_of("__row_id")?;
-                let stored_ids = stored.column(stored_idx).as_any()
-                    .downcast_ref::<UInt64Array>()
-                    .ok_or_else(|| crate::ChunkDbError::Serialization(
-                        "stored __row_id is not UInt64".to_string(),
-                    ))?;
-                for &row_id in stored_ids.values() {
-                    if target_ids.contains(&row_id)
-                        && actual.insert(row_id, coord.cell()).is_some()
-                    {
-                        return Err(crate::ChunkDbError::Serialization(format!(
-                            "__row_id {} exists in multiple adaptive cells", row_id
-                        )));
-                    }
-                }
-            }
+            desired.insert(row_id, cell);
         }
         drop(dimension_router);
         drop(row_router);
 
-        for (&row_id, desired_cell) in &desired {
-            if let Some(actual_cell) = actual.get(&row_id) {
-                if actual_cell != desired_cell {
-                    return Err(crate::ChunkDbError::Config(format!(
-                        "update moves __row_id {} from cell {:?} to {:?}; use delete_rows + insert",
-                        row_id, actual_cell, desired_cell
-                    )));
-                }
+        let actual = self.existing_rows(row_ids.values())?;
+        for (id, desired_cell) in desired {
+            let actual_cell = actual.get(&id).ok_or_else(|| missing_row(id))?;
+            if *actual_cell != desired_cell {
+                return Err(ChunkDbError::Config(format!(
+                    "update moves __row_id {id} from cell {actual_cell:?} to {desired_cell:?}; use delete_rows + insert"
+                )));
             }
         }
         Ok(())
     }
 
+    /// Called only during exclusive database recovery, before a checkpoint.
+    /// Scan a single physical group per leaf, retaining IDs for at most one
+    /// row bucket at a time in addition to the live hot buffer.
+    pub(crate) fn recovered_id_floor(&self, scan_files: bool) -> Result<u64> {
+        let table = &self.config.name;
+        let mut floor = 0;
+        let mut hot = HashSet::new();
+        let duplicate = |id| {
+            ChunkDbError::Serialization(format!(
+                "duplicate Snowflake ID {id} in table {table:?} during recovery"
+            ))
+        };
+        for entry in self.patch_log.get_patches(&hot_buffer_key(table)) {
+            let PatchOp::Insert(batch) = entry.op else {
+                return Err(ChunkDbError::Serialization(format!(
+                    "invalid hot buffer operation in table {table:?}"
+                )));
+            };
+            for &id in batch_ids(&batch)? {
+                floor = floor.max(next_after_id(id)?);
+                if scan_files && !hot.insert(id) {
+                    return Err(duplicate(id));
+                }
+            }
+        }
+        if !scan_files {
+            return Ok(floor);
+        }
+
+        let mut chunks = self.catalog.all_chunks(table)?;
+        chunks.retain(|(coord, _)| coord.col_group == 0);
+        chunks.sort_unstable_by_key(|(coord, _)| (coord.level, coord.row_bucket));
+        let router = self.level_map.routing();
+        let mut previous = None;
+        let mut seen = HashSet::new();
+        let mut deleted = HashSet::new();
+        for (coord, version) in chunks {
+            let cell = (coord.level, coord.row_bucket);
+            if previous != Some(cell) {
+                seen.clear();
+                deleted.clear();
+                // A buffered insert may legitimately reuse a deleted ID.
+                if !hot.is_empty() {
+                    for entry in self.patch_log.get_patches(&patch_key(table, cell.0, cell.1)) {
+                        if let PatchOp::Delete(ids) = entry.op {
+                            deleted.extend(ids);
+                        }
+                    }
+                }
+                previous = Some(cell);
+            }
+            let path = chunk_path(&self.base_path, table, &coord, version);
+            for batch in id_reader(std::fs::File::open(path)?)? {
+                for &id in batch_ids(&batch?)? {
+                    if router.route(id) != cell {
+                        return Err(ChunkDbError::Serialization(format!(
+                            "misrouted Snowflake ID {id} in table {table:?} during recovery"
+                        )));
+                    }
+                    if !seen.insert(id) || (hot.contains(&id) && !deleted.contains(&id)) {
+                        return Err(duplicate(id));
+                    }
+                    floor = floor.max(next_after_id(id)?);
+                }
+            }
+        }
+        Ok(floor)
+    }
+
+    /// Locate only requested IDs. Column group zero always contains the ID.
+    /// A pending delete hides an ID even if its old base still contains it.
+    fn existing_rows(&self, ids: &[u64]) -> Result<HashMap<u64, CellCoordinate>> {
+        let table = &self.config.name;
+        let mut targets: HashMap<(u16, u64), HashSet<u64>> = HashMap::new();
+        let router = self.level_map.routing();
+        for &id in ids {
+            targets.entry(router.route(id)).or_default().insert(id);
+        }
+        drop(router);
+        if targets.is_empty() {
+            return Ok(HashMap::new());
+        }
+        for (&(level, bucket), wanted) in &mut targets {
+            for entry in self.patch_log.get_patches(&patch_key(table, level, bucket)) {
+                if let PatchOp::Delete(deleted) = entry.op {
+                    for id in deleted {
+                        wanted.remove(&id);
+                    }
+                }
+            }
+        }
+
+        let mut actual = HashMap::new();
+        for (coord, version) in self.catalog.all_chunks(table)? {
+            if coord.col_group != 0 {
+                continue;
+            }
+            let Some(wanted) = targets.get(&(coord.level, coord.row_bucket)) else {
+                continue;
+            };
+            let path = chunk_path(&self.base_path, table, &coord, version);
+            let file = std::fs::File::open(&path)?;
+            let mut key = b"ids:".to_vec();
+            key.extend_from_slice(&RowKey::from(&coord).cache_key(table));
+            let stored = if let Some(batch) = self.chunk_cache.get(&key, version) {
+                batch
+            } else {
+                let batches = id_reader(file)?.collect::<std::result::Result<Vec<_>, _>>()?;
+                let Some(first) = batches.first() else {
+                    continue;
+                };
+                let batch = arrow::compute::concat_batches(&first.schema(), &batches)?;
+                self.chunk_cache.put(key, batch.clone(), version);
+                batch
+            };
+            for &id in batch_ids(&stored)? {
+                if wanted.contains(&id) && actual.insert(id, coord.cell()).is_some() {
+                    return Err(ChunkDbError::Serialization(format!(
+                        "duplicate stored __row_id {id}"
+                    )));
+                }
+            }
+        }
+        Ok(actual)
+    }
+
     /// Materialize the hot buffer (entries up to the current transaction)
-    /// into chunk files through the normal insert path. Crash-safe: rows keep
-    /// the __row_id assigned at buffer time, so if we crash between the
-    /// insert and the clear, the replayed re-insert is deduplicated by
-    /// merge-on-write. Returns the version written (None = buffer empty).
+    /// into chunk files. Catalog publication includes the last buffered
+    /// transaction so a restart never replays materialized inserts.
     pub fn flush_hot(&self) -> Result<Option<u64>> {
+        let _guard = self.write_lock.lock().unwrap();
+        self.flush_hot_locked()
+    }
+
+    fn flush_hot_locked(&self) -> Result<Option<u64>> {
         let key = hot_buffer_key(&self.config.name);
         let snapshot_tx = self.catalog.current_transaction_id();
         let entries = self.patch_log.get_patches_up_to(&key, snapshot_tx);
@@ -532,9 +682,28 @@ impl BatchInserter {
         }
 
         let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-        let version = self.insert(&merged)?;
-        self.patch_log.clear_patches_up_to(&key, snapshot_tx)?;
+        let (prepared, floor) = self.prepare_batch(&merged, false)?;
+        let version = self.insert_locked(&prepared, &[(key, snapshot_tx)], floor)?;
         Ok(Some(version))
+    }
+
+    fn compactor(&self) -> Compactor<'_> {
+        Compactor::new(
+            &self.catalog,
+            &self.patch_log,
+            &self.chunk_cache,
+            &self.base_path,
+            &self.compaction_lock,
+            &self.config,
+        )
+    }
+
+    pub(crate) fn compact(&self) -> Result<CompactionResult> {
+        let _guard = self.write_lock.lock().unwrap();
+        let mut result = self.compactor().compact_all(&self.config.name)?;
+        self.flush_hot_locked()?;
+        result.cells_merged = self.rebalance_locked()?.cells_merged;
+        Ok(result)
     }
 
     /// Coalesce underfilled local hash/range siblings after deletes have been
@@ -543,6 +712,10 @@ impl BatchInserter {
     /// row-cell patch log is clean, and callers may trigger it explicitly.
     pub fn rebalance_underfilled(&self) -> Result<RebalanceResult> {
         let _write_guard = self.write_lock.lock().unwrap();
+        self.rebalance_locked()
+    }
+
+    fn rebalance_locked(&self) -> Result<RebalanceResult> {
         let Some(max_cell_rows) = self.config.partitioning.max_cell_rows else {
             return Ok(RebalanceResult::default());
         };
@@ -731,28 +904,64 @@ impl BatchInserter {
         Ok(())
     }
 
-    /// Return `batch` with a `__row_id` column prepended and the remaining
-    /// columns ordered per the table schema — the shape hot-buffer batches
-    /// carry (all buffered batches must concat at flush time).
-    fn with_row_id_column(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let row_ids = self.get_or_generate_row_ids(batch, batch.num_rows())?;
-        let table_schema = self.config.arrow_schema();
-        let batch_schema = batch.schema();
-
-        let mut fields: Vec<Field> = vec![Field::new("__row_id", DataType::UInt64, false)];
-        let mut arrays: Vec<ArrayRef> =
-            vec![Arc::new(UInt64Array::from(row_ids)) as ArrayRef];
-
-        for field in table_schema.fields() {
-            if field.name() == "__row_id" {
-                continue;
+    /// Validate before touching any physical group or WAL entry. Normalize
+    /// order and nullability metadata so full-row patches, hot and base data
+    /// share exactly the table schema, including when a batch has no nulls.
+    /// The optional floor is published only on successful insert or flush.
+    fn prepare_batch(&self, batch: &RecordBatch, update: bool) -> Result<(RecordBatch, Option<u64>)> {
+        let expected = self.config.arrow_schema();
+        let incoming = batch.schema();
+        let mut names = HashSet::new();
+        for (field, array) in incoming.fields().iter().zip(batch.columns()) {
+            let name = field.name();
+            if !names.insert(name) {
+                return Err(ChunkDbError::Config(format!("duplicate column {name}")));
             }
-            let idx = batch_schema.index_of(field.name())?;
-            fields.push(Field::clone(batch_schema.field(idx)));
-            arrays.push(batch.column(idx).clone());
+            let target = expected.field_with_name(name)?;
+            if field.data_type() != target.data_type() {
+                return Err(ChunkDbError::Config(format!(
+                    "column {name} expects {:?}, got {:?}",
+                    target.data_type(),
+                    field.data_type()
+                )));
+            }
+            let identity = match &self.config.row_id_strategy {
+                RowIdStrategy::SingleColumn(key) => key == name,
+                RowIdStrategy::CompositeHash(keys) => keys.contains(name),
+                RowIdStrategy::Snowflake => false,
+            };
+            if (identity || !target.is_nullable()) && array.null_count() > 0 {
+                return Err(ChunkDbError::Config(format!(
+                    "null in required column {name}"
+                )));
+            }
         }
-
-        Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+        let mut arrays = Vec::with_capacity(expected.fields().len());
+        for field in expected.fields().iter().skip(1) {
+            let index = incoming.index_of(field.name())?;
+            arrays.push(batch.column(index).clone());
+        }
+        let explicit = incoming.index_of("__row_id").is_ok();
+        if update && !explicit {
+            return Err(ChunkDbError::Config("update requires __row_id".into()));
+        }
+        let snowflake = matches!(self.config.row_id_strategy, RowIdStrategy::Snowflake);
+        let ids = self.get_or_generate_row_ids(batch, explicit)?;
+        if explicit || !snowflake {
+            validate_unique_ids(&ids)?;
+        }
+        if explicit && !snowflake && batch_ids(batch)? != ids.as_slice() {
+            return Err(ChunkDbError::Config(
+                "__row_id differs from its source columns. To change identity use delete_rows + insert".into(),
+            ));
+        }
+        let floor = if explicit && snowflake && !update {
+            ids.iter().max().copied().map(next_after_id).transpose()?
+        } else {
+            None
+        };
+        arrays.insert(0, Arc::new(UInt64Array::from(ids)));
+        Ok((RecordBatch::try_new(expected, arrays)?, floor))
     }
 
     /// Choose and execute one adaptive split for an overflowing logical cell.
@@ -1091,9 +1300,6 @@ impl BatchInserter {
 
         for (parent_coord, parent_version) in &parents {
             let path = chunk_path(&self.base_path, table, parent_coord, *parent_version);
-            if !path.exists() {
-                continue;
-            }
             let base = Self::read_parquet_file(&path)?;
             let clean = if patches.is_empty() {
                 base
@@ -1200,63 +1406,39 @@ impl BatchInserter {
         Ok(())
     }
 
-    fn get_or_generate_row_ids(&self, batch: &RecordBatch, num_rows: usize) -> Result<Vec<u64>> {
-        use crate::config::table_config::RowIdStrategy;
-
-        // Check if user provided __row_id explicitly
-        if let Ok(idx) = batch.schema().index_of("__row_id") {
-            let col = batch.column(idx);
-            let arr = col.as_any().downcast_ref::<UInt64Array>()
-                .ok_or_else(|| crate::ChunkDbError::Config(
-                    "__row_id must be UInt64".to_string()
-                ))?;
-            return Ok(arr.values().to_vec());
-        }
-
-        // Generate based on strategy
+    // Use the same derivation for generated keys and explicit-ID validation.
+    fn get_or_generate_row_ids(&self, batch: &RecordBatch, explicit: bool) -> Result<Vec<u64>> {
         match &self.config.row_id_strategy {
+            RowIdStrategy::Snowflake if explicit => Ok(batch_ids(batch)?.to_vec()),
             RowIdStrategy::Snowflake => {
-                // Allocate row IDs atomically from catalog
-                let start_id = self.catalog.allocate_row_ids(num_rows as u64)?;
-                Ok((start_id..start_id + num_rows as u64).collect())
+                let count = batch.num_rows() as u64;
+                let start = self.catalog.allocate_row_ids(count)?;
+                Ok((start..start + count).collect())
             }
-
-            RowIdStrategy::SingleColumn(col_name) => {
-                // Use single column as row_id (numeric or string types)
-                let col_idx = batch.schema().index_of(col_name)?;
-                let col = batch.column(col_idx);
-
-                // Try different types
-                if let Some(arr) = col.as_any().downcast_ref::<UInt64Array>() {
-                    Ok(arr.values().to_vec())
-                } else if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-                    // Order-preserving mapping: negative values → lower buckets
-                    Ok(arr.values().iter().map(|&v| i64_to_ordered_u64(v)).collect())
-                } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::UInt32Array>() {
-                    Ok(arr.values().iter().map(|&v| v as u64).collect())
-                } else if let Some(arr) = col.as_any().downcast_ref::<arrow::array::Int32Array>() {
-                    Ok(arr.values().iter().map(|&v| i64_to_ordered_u64(v as i64)).collect())
-                } else if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-                    // Hash string values to u64 (for UUIDs, etc.)
-                    Ok(arr.iter()
-                        .map(|opt_str| {
-                            let s = opt_str.expect("Primary key column contains null value");
-                            HashRegistry::raw_hash_string(s)
-                        })
+            RowIdStrategy::SingleColumn(name) => {
+                let column = batch.column(batch.schema().index_of(name)?);
+                let data_type = column.data_type();
+                if data_type.is_signed_integer() {
+                    let wide = arrow::compute::cast(column, &DataType::Int64)?;
+                    let values = wide.as_any().downcast_ref::<Int64Array>().unwrap();
+                    Ok(values.values().iter().map(|&v| i64_to_ordered_u64(v)).collect())
+                } else if data_type.is_unsigned_integer() {
+                    let wide = arrow::compute::cast(column, &DataType::UInt64)?;
+                    let values = wide.as_any().downcast_ref::<UInt64Array>().unwrap();
+                    Ok(values.values().to_vec())
+                } else if let Some(values) = column.as_any().downcast_ref::<StringArray>() {
+                    Ok((0..values.len())
+                        .map(|i| HashRegistry::raw_hash_string(values.value(i)))
                         .collect())
                 } else {
-                    Err(crate::ChunkDbError::Config(
-                        format!("Primary key column '{}' must be Int64, UInt64, Int32, UInt32, or Utf8, got {:?}",
-                                col_name, col.data_type())
-                    ))
+                    Err(ChunkDbError::Config(format!(
+                        "unsupported row-id source {name:?} of type {data_type:?}"
+                    )))
                 }
             }
-
-            RowIdStrategy::CompositeHash(col_names) => {
-                (0..num_rows)
-                    .map(|row_idx| composite_row_id(batch, col_names, row_idx))
-                    .collect()
-            }
+            RowIdStrategy::CompositeHash(names) => (0..batch.num_rows())
+                .map(|index| composite_row_id(batch, names, index))
+                .collect(),
         }
     }
 
@@ -1423,6 +1605,33 @@ impl BatchInserter {
         UInt64Array::from_iter_values(indices.iter().map(|&i| values[i]))
     }
 
+}
+
+fn id_reader(file: std::fs::File) -> Result<ParquetRecordBatchReader> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let id = builder.schema().index_of("__row_id")?;
+    let mask = ProjectionMask::roots(builder.parquet_schema(), [id]);
+    Ok(builder.with_projection(mask).build()?)
+}
+
+fn next_after_id(id: u64) -> Result<u64> {
+    id.checked_add(1).ok_or_else(|| {
+        ChunkDbError::Config("explicit Snowflake ID u64::MAX has no representable successor".into())
+    })
+}
+
+fn validate_unique_ids(ids: &[u64]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if !seen.insert(id) {
+            return Err(ChunkDbError::Config(format!("duplicate __row_id {id} in one batch")));
+        }
+    }
+    Ok(())
+}
+
+fn missing_row(id: u64) -> ChunkDbError {
+    ChunkDbError::Config(format!("no live row with __row_id {id}"))
 }
 
 fn evaluate_candidate(

@@ -68,3 +68,9 @@ path = "examples/playground.rs"
 name = "chunkdb_vs_duckdb_benchmark"
 path = "examples/chunkdb_vs_duckdb_benchmark.rs"
 required-features = ["duckdb-benchmark"]
+
+# In-process adapter for benchmarks/comparison/run.py. It is not part of the library.
+[[example]]
+name = "comparison"
+path = "benchmarks/comparison/chunk.rs"
+crate-type = ["cdylib"]

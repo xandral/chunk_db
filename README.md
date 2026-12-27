@@ -4,6 +4,10 @@
 >
 > **AI-assisted development**: This project was built with significant assistance from Claude (Anthropic). Implementation, benchmarks, and documentation were developed collaboratively between a human developer and an AI assistant.
 
+The [design document](docs/design.md) (Italian) defines the proposed storage
+architecture, transaction semantics, implementation steps and validation plan.
+It distinguishes the existing prototype from features still to be built.
+
 A columnar storage engine built on Arrow and Parquet that physically partitions
 data across four dimensions — row buckets, column groups, hash buckets and
 range buckets — and refines overloaded row/hash/range cells locally. Queries
@@ -13,6 +17,18 @@ Inspired by the [Zarr](https://zarr.dev/) chunked array model, ChunkDB
 investigates applying the same idea to tabular data: split a logical table into
 a grid of small, independently addressable Parquet files, each identified by a
 multi-dimensional coordinate.
+
+**Before upgrading an existing database**, stop the old executable and copy the
+entire database directory, including `wal/patches.wal`. The first open scans
+the ID column of live Snowflake chunks and checks buffered rows before
+checkpointing the legacy log. Allow extra time for this scan. If the WAL is
+missing, restore a complete backup. Older executables can discard the new log
+on open. Use the backup for rollback.
+
+Each table needs its own physical directory. Creation refuses an existing
+directory for a new table. Opening a database rejects aliases and symlinks
+in table or chunk directories. Garbage collection checks the directory again
+before removing files.
 
 ## Core idea
 
@@ -196,9 +212,9 @@ that cannot match:
 - **Hash pruning**: filter `sensor_id = X` -> compute the bucket at each
   candidate's local level, discard non-matching chunks.
 - **Range pruning**: filter `timestamp BETWEEN a AND b` -> test overlap at
-  each candidate's local level, discard the rest. One-sided filters (e.g.,
-  `timestamp > X`) are bounded using global min/max statistics tracked
-  by the catalog.
+  each candidate's local level, discard the rest. One-sided filters keep the
+  open end at the limit of the integer domain. Insert-time statistics can
+  become stale after updates.
 - **Column-group pruning**: only read groups that contain requested columns.
 - **Version resolution**: keep only the latest version per coordinate, (for that transaction).
 
@@ -206,19 +222,22 @@ that cannot match:
 
 Each Parquet file has per-column min/max statistics per row group. Row groups
 whose statistics prove no row can match (e.g., `max < filter_value` for a
-`>=` filter) are skipped without reading data.
+`>=` filter) are skipped without reading data. For cells with pending changes,
+all row groups are eligible and filtering follows patch application.
 
 ### Layer 3: row-level filtering (Arrow SIMD)
 
-Surviving rows are filtered with Arrow compute kernels (boolean mask, AND
-across predicates). This is the only stage that examines individual values.
+Arrow evaluates the Boolean expression tree on the surviving rows. Disjunctions
+use null-aware masks, including when a row matches more than one branch.
 
 ---
 
 ## Getting started
 
 ```rust
-use chunk_db::{ChunkDb, TableBuilder, Filter};
+use std::sync::Arc;
+use arrow::array::{Int64Array, StringArray};
+use chunk_db::{ChunkDb, TableBuilder, Filter, RecordBatch};
 
 // Open (or create) a database
 let mut db = ChunkDb::open("/tmp/mydb")?;
@@ -230,8 +249,9 @@ let config = TableBuilder::new("events", "/tmp/mydb")
     .add_column("value", "Int64", true)
     .chunk_rows(1_000_000)          // deliberately coarse level-zero row grid
     .add_hash_dimension("sensor_id", 4)
+    .add_range_dimension("timestamp", 3600)
     .max_cell_rows(100_000)         // refine row/hash/range on overflow
-    .with_primary_key_as_row_id("timestamp")
+    .with_snowflake_id()            // sensors can report at the same instant
     .build();
 
 db.create_table(config)?;
@@ -262,14 +282,13 @@ reloads all tables automatically (and replays the WAL — see below).
 
 ```rust
 // Update rows (batch must carry __row_id + all table columns) and delete by
-// __row_id. Both are journaled as patches (fsynced to the WAL, applied
-// merge-on-read) — no Parquet rewrite until compaction.
+// __row_id. Each call journals its entire batch in one synced WAL frame.
+// The two calls below are separate commits.
 db.update_rows("events", &updated_batch)?;
 db.delete_rows("events", &[row_id_a, row_id_b])?;
-db.compact("events")?;              // materialize patches, truncate the WAL
+db.compact("events")?;              // materialize changes for this table
 
-// Buffered insert: fsynced to the WAL and immediately queryable, but not yet
-// materialized to Parquet — much cheaper than insert() for small batches.
+// Buffered inserts require new identities. They are immediately queryable.
 db.insert_buffered("events", &batch)?;
 db.flush_hot_buffer("events")?;     // materialize (merge-on-write)
 
@@ -283,10 +302,19 @@ stream.close()?;
 db.collect_garbage("events", std::time::Duration::from_secs(60))?;
 ```
 
-Everything acknowledged by these calls survives a crash: patches and buffered
-inserts are replayed from the WAL on `open`. See
-[docs/release-0.3-patch-wal.md](docs/release-0.3-patch-wal.md) and
-[docs/release-0.4-hot-buffer-gc.md](docs/release-0.4-hot-buffer-gc.md).
+A table has one writer at a time. Each `insert`, `insert_buffered`,
+`update_rows` or `delete_rows` call publishes one logical change to that
+table. A transaction spanning several calls or tables is outside the API.
+Direct inserts replace matching IDs in the same leaf. Buffered inserts require
+new IDs. Duplicate IDs in a batch, updates or deletes targeting absent rows,
+and changes that would move an existing ID between cells return an error.
+To relocate a row, delete and insert it in two separate calls. Readers can
+observe the gap between them.
+
+A `StreamInserter` can return `ChunkDbError::BufferedCommit` if a write was
+journaled and the automatic flush failed. Retry the flush alone in this case.
+The [recovery tests](src/write/crash_tests.rs) interrupt the process at
+known points. Power loss and failed storage devices need separate testing.
 
 ---
 
@@ -297,16 +325,16 @@ The row ID determines which row bucket a row lands in. Four strategies:
 | Strategy | Builder method | How `__row_id` is computed |
 |---|---|---|
 | Snowflake (default) | `.with_snowflake_id()` | Atomic counter from catalog. Sequential, unique. |
-| Single column (numeric) | `.with_primary_key_as_row_id("ts")` | Order-preserving mapping to u64 via `i64_to_ordered_u64()`. Row buckets align with data values. Negative values (e.g., dates before Unix epoch) are handled correctly. |
+| Single column (integer) | `.with_primary_key_as_row_id("ts")` | Signed integers use `i64_to_ordered_u64()`. Unsigned integers keep their value. All four widths from 8 to 64 bits are supported. |
 | Single column (string) | `.with_primary_key_as_row_id("uuid")` | `xxh3_64(string)` -- deterministic hash. |
-| Composite hash | `.with_composite_key_as_row_id(vec!["a","b"])` | `xxh3_64(len(a) ++ a ++ len(b) ++ b)`. Length-prefix encoding prevents collisions. |
+| Composite hash | `.with_composite_key_as_row_id(vec!["a","b"])` | `xxh3_64(len(a) ++ a ++ len(b) ++ b)`. Length prefixes disambiguate fields. A 64-bit hash can still collide. |
 
-Using a date or timestamp column as row ID is a natural choice for
-time-series data: row buckets correspond to time windows, and range queries
-on the timestamp can skip entire buckets. Negative values (timestamps before
-Unix epoch, 1970-01-01) are supported — the order-preserving `i64_to_ordered_u64()`
-mapping (XOR with sign bit) ensures that negative values land in contiguous,
-correctly ordered buckets.
+Use a timestamp as the row ID only when each timestamp is unique across
+the entire table. For simultaneous sensor measurements, use generated IDs
+and a time range dimension, or supply an independent unique event key.
+A direct insert with the same explicit ID in the same leaf replaces the
+previous row. Buffered inserts require a new ID. Explicit Snowflake IDs
+must be below `u64::MAX` so the next counter value is representable.
 
 ---
 
@@ -325,7 +353,7 @@ db.select_all("events")
     .filter(Filter::between("timestamp", 0, 3600))
     .execute().await?;
 
-// OR conditions (disjunctive normal form)
+// OR conditions
 db.select_all("events")
     .filter(
         Filter::eq("sensor_id", "s0").or(Filter::eq("sensor_id", "s1"))
@@ -342,6 +370,14 @@ db.select_all("events").max("value").await?;     // -> Option<i64>
 // Limit
 db.select_all("events").limit(100).execute().await?;
 ```
+
+`limit(n)` applies before aggregation on the matching rows. Row order is
+unspecified. `count` counts rows. Other aggregates skip null values.
+`sum`, `min` and `max` accept integer columns and report out-of-range results.
+`avg` also accepts floating-point inputs. With no valid inputs, `sum` and
+`avg` return zero and `QueryBuilder::min/max` return `None`. For the direct
+executor, `min_opt` and `max_opt` preserve the distinction between an empty
+result and a valid integer extreme.
 
 ### Filter constructors
 
@@ -363,9 +399,9 @@ The query engine attempts to minimize I/O by reading only the columns required:
 
 | Query type | Columns actually read |
 |---|---|
-| `COUNT(*) WHERE x=y` | Only filter columns |
-| `SUM(col) WHERE x=y` | Target + filter columns |
-| `SELECT a, b WHERE x=y` | Projection + filter columns |
+| `COUNT(*) WHERE x=y` | Row ID and filter columns |
+| `SUM(col) WHERE x=y` | Row ID, target and filter columns |
+| `SELECT a, b WHERE x=y` | Row ID, projection and filter columns |
 | `SELECT *` | All columns |
 
 On a 128-column table, `COUNT(*)` reads 1-2 columns instead of 128. The effectiveness depends on column group configuration.
@@ -387,8 +423,8 @@ db.insert("events", &batch)
        if coordinate already exists in catalog:
          read existing parquet, concat, dedup by __row_id (merge-on-write)
        sort by range/hash/__row_id; write bounded row groups + Bloom filters
-       update catalog version
-  -> flush catalog
+       sync file and directory entry
+  -> publish all coordinates and WAL retirement points in one synced sled batch
   -> for each overflow: measure every valid axis and split recursively
 
 db.insert_buffered / StreamInserter::write
@@ -410,18 +446,18 @@ db.compact / db.rebalance
 ```
 db.select(...).filter(...).execute()
   -> build extended projection (user columns + filter columns)
-  -> prune_chunks():
-       load all coordinates from catalog
+  -> prune_snapshot
+       use the captured coordinates and versions
        eliminate by hash, range, column group, version
   -> group surviving chunks by RowKey (row + every bucket/local level)
-  -> parallel scan (Tokio async + Rayon):
-       for each RowKey:
-         chunk cache hit? serve cached batch (+ patch delta)
+  -> parallel scan with Rayon
+       for each RowKey
+         use a full cache entry only at the identical snapshot
          read parquet files (one per required column group)
          if multiple groups: vertical_join on __row_id
          apply pending patches up to the query snapshot (merge-on-read)
          apply row-level filters
-  -> union the hot buffer (filtered, deduplicated by __row_id)
+  -> append filtered hot rows from the same snapshot
   -> apply final projection (remove filter-only columns)
   -> return Vec<RecordBatch>
 ```
@@ -438,9 +474,9 @@ When a query spans multiple column groups, batches are joined on `__row_id`:
 
 ### Parallelism
 
-- **Tokio**: top-level async orchestration, semaphore-bounded concurrency.
-- **Rayon**: parallel chunk scanning, aggregation, projection within each task.
-- No nested `par_iter` to avoid thread pool exhaustion.
+Rayon distributes the row cells and their column groups across its workers.
+The async query API currently performs synchronous file reads on these workers.
+Tokio manages the background compaction loop.
 
 ### Catalog
 
@@ -451,15 +487,21 @@ Backed by [sled](https://github.com/spacejam/sled) (embedded persistent KV store
 | `bincode(ChunkCoordinate)` | Latest version (u64) |
 | `__next_txn_id__` | Monotonic transaction counter |
 | `__next_row_id__` | Snowflake allocator |
+| `__snowflake_reconciled_v1__` | One-time check of legacy Snowflake IDs completed |
 | `__table_config__<name>` | Persisted TableConfig |
-| `__range_stats__<table>_<col>` | Global min/max per range dimension |
+| `__range_v2__<length>:<table>:<col>` | Observed insert bounds for diagnostics |
+| `__materialized__<patch key>` | Last transaction represented by durable files for this key |
 | level map snapshot per table | Refined row cells |
 | dimension map snapshot per table | Local hash/range internal nodes and split axes |
 
-Updates, deletes and the hot buffer live in the WAL-backed `PatchLog`
-(`wal/patches.wal`): every mutation is fsynced before it is acknowledged,
-replayed on `open`, checkpointed at open, and truncated once compaction or
-splits materialize everything.
+Each buffered insert, update or delete writes and syncs a single frame in
+`wal/patches.wal`. On open, the engine replays complete frames and omits the
+entries already materialized in the catalog. An incomplete final frame is
+discarded. A checksum failure stops recovery before checkpointing.
+The WAL is checkpointed on open and when no pending changes remain.
+An exclusive lock on `wal/patches.wal.lock` survives checkpoints. Drop all
+clones of `db.patch_log()` before reopening. The lock file can remain on disk
+after the operating system releases the lock.
 
 ---
 
@@ -496,12 +538,14 @@ src/
     patch_apply.rs         Merge-on-read patch application + projection
     compaction.rs          Compactor: base + patches -> clean new version
     auto_compaction.rs     Background compaction task
+    crash_tests.rs         Process interruption and recovery tests
   query/
     filter.rs              Filter, FilterOp, FilterValue, CompositeFilter (OR)
-    pruning.rs             Chunk-level pruning (level-aware), row-group pruning
+    pruning.rs             Level-aware candidate selection on pinned coordinates
+    aggregate.rs           Null-aware integer aggregates and floating-point means
     query_builder.rs       Fluent API (select/filter/count/sum/...)
     direct_executor.rs     Query execution, patches, hot-buffer union, filters
-    chunk_merger.rs        RowKey grouping, vertical_join, OR deduplication
+    chunk_merger.rs        RowKey grouping and vertical join
 ```
 
 ---
@@ -535,7 +579,15 @@ cargo run --release --features duckdb-benchmark --example chunkdb_vs_duckdb_benc
 
 See [`examples/README.md`](examples/README.md) for the full list of examples and API reference.
 
-### Current benchmark verdict
+### Persistent engine results
+
+The [recovery and performance report](docs/review-generale-2026-12-21/correzioni.md)
+covers the corrected engine. With 174,720 UCI rows and 64 pending updates,
+the adaptive layout's median SUM fell from 50.89 to 4.21 ms. Both fixed
+layouts also improved. The larger fixed cells took 4.03 ms on the same scan.
+These results cover a local workload and single-table commits.
+
+### Earlier layout benchmark
 
 The Phase 3 benchmark varies uniform/Zipf data and ordered/UUID row IDs. On
 500k rows, the adaptive grid reduces the uniform ordered layout from 832 files
@@ -564,9 +616,15 @@ See [`benchmarks/README.md`](benchmarks/README.md) for full documentation, param
 
 ### Test coverage
 
+Run `cargo test --locked --offline --all-targets` for the library, integration
+tests and examples. The [recovery tests](tests/recovery_contract.rs) cover
+legacy IDs, WAL ownership, missing files, integer keys and split order. The
+[public contract tests](tests/engine_contract.rs) compare rows and aggregates
+against input-derived expectations through cache use, compaction and reopen.
+
 | Area | Covers |
 |---|---|
-| Unit tests (inline, 74) | Row/hash/range refinement math, topology snapshots, legacy migration, filenames, patch WAL/application, cache and range stats |
+| Library tests (78) | Row/hash/range refinement math, topology snapshots, legacy migration, filenames, patch WAL/application, cache and range stats |
 | Query/write integration | Multi-batch insert, pruning, all filter ops, aggregations, projections, OR, limit, column groups + vertical join, negative timestamps |
 | Mutations & concurrency | Snapshot-safe cache, updates/deletes, partition-key rejection, WAL replay, concurrent insert/compaction and GC |
 | Adaptive grid | Row/hash/range split, exact level-aware pruning, reopen, column groups, sibling merge, physical sort/row groups and concurrent routing |
@@ -630,8 +688,8 @@ files are intentional.
 
 ### range_dimension vs row_bucket
 
-When using `with_primary_key_as_row_id("timestamp")`:
-- **row_bucket** already provides temporal partitioning: `row_bucket = timestamp / chunk_rows`
+The following applies only to a table with a globally unique integer timestamp.
+- Signed timestamp keys use `row_bucket = i64_to_ordered_u64(timestamp) / chunk_rows`
 - **range_dimension** on timestamp creates ADDITIONAL partitioning
 
 **Design decision**:
@@ -654,7 +712,7 @@ Example:
 .add_range_dimension("timestamp", 3600)  // Hour-based pruning
 ```
 
-Row bucket pruning on the primary key column is automatic. When filtering on the primary key (e.g., `timestamp BETWEEN ...`), row buckets are pruned without needing an explicit range dimension.
+The engine can prune row buckets directly for a single signed integer key. A time range dimension is useful when timestamps repeat and the row ID is generated independently.
 
 ### Column groups
 
@@ -676,19 +734,19 @@ to store separately blocks of columns.
    local siblings can merge back, but unrelated level-zero cells cannot be
    packed together. A base grid that starts too fine still creates many small
    files, especially with UUID and skewed dimensions.
-2. **GC is manual** — `collect_garbage()` removes superseded versions and pre-split parents, but nothing schedules it; and a long-running query that snapshotted its chunk list before a GC can fail if its files are collected under it.
-3. **Hardcoded concurrency** — Semaphore limit (128) not configurable.
-4. **Catalog enumeration on every query** — `all_chunks()` is served by an
-   in-memory index, but pruning still starts from every live coordinate rather
-   than walking only predicate-compatible leaves.
-5. **Serialized writers** — a per-table lock makes insert, compaction and
-   rebalance correct, but limits write concurrency.
-6. **Bloom filters are write-only** — hash keys and `__row_id` receive Parquet
-   Bloom filters, but the direct executor currently uses only coordinate and
-   row-group-statistics pruning.
-7. **Chunk files ride the OS page cache** — Parquet writes and the sled catalog are not fsynced per insert; an acknowledged `insert()` can be lost on power failure (not on process crash). `insert_buffered` (WAL-backed) is the durable path; a chunk-file fsync policy is future work.
-
-
+2. **Manual GC.** Long-lived readers pin old Parquet versions. Run
+   `collect_garbage` after dropping them to release those files.
+3. **Snapshot capture.** A new executor can wait for an ongoing table write,
+   including its I/O. Existing executors can keep reading their pinned versions.
+4. **Catalog enumeration.** Pruning starts from every live coordinate in
+   the table. Capturing a snapshot also copies references to its pending batches.
+5. **Serialized writers.** Inserts, buffered writes, updates, deletes,
+   compaction, rebalancing and GC share one writer lock per table.
+6. **Bloom filters.** Parquet Bloom filters are sized to each row group's
+   maximum number of keys. The reader uses coordinates and statistics.
+7. **Recovery coverage.** Tests cover abrupt process exits and truncated WAL
+   writes on local storage. Power loss, network filesystems and failed hardware
+   remain unverified.
 
 ### Limitations
 
@@ -701,22 +759,24 @@ to store separately blocks of columns.
   base intersections into one physical segment.
 - **Partition-key updates do not relocate**: an update that would change its
   hash/range cell is rejected explicitly; perform delete + insert instead.
-- **OR conditions**: Fully implemented but may read duplicate chunks (deduplication happens post-read).
+- **OR conditions.** Only predicates mandatory in all branches contribute to pruning. A disjunction can still require a broad scan.
 - **String filters**: Only `Eq` and `NotEq` have row-level implementations. Other operators return errors.
 - **No distributed mode**: Single-node only. Catalog is local sled DB.
-- **Snapshot isolation is patch-level only**: queries see patches up to their
-  snapshot transaction, but base Parquet rewrites are represented only by the
-  latest catalog version, not a complete historical MVCC chain.
+- **Snapshot lifetime.** `create_executor` captures the table's Parquet versions,
+  buffered rows and patches. Retain the executor to repeat a read. Each
+  query builder captures a new view on execution. Historical snapshots cannot
+  be reopened after the executor is dropped or the process exits.
 - **Batch-in-memory reads**: Queries currently materialize all matching chunks into `Vec<RecordBatch>` in memory before returning. For large result sets this can cause high memory usage. A streaming approach (returning an async `RecordBatchStream` that yields batches lazily as chunks are read) is planned but not yet implemented.
 - **Query API surface**: The current filter API (`Filter::eq`, `Filter::between`, `.or()`) covers common cases but remains low-level and verbose for complex predicates. A future goal is to simplify the API (e.g., more ergonomic compound filters, builder-style predicates) and extend operator coverage (e.g., `IN`, `LIKE`, range operators on strings). This is not urgent but would improve usability.
 
 
 ## Status and roadmap
 
-The agreed target architecture is the **hierarchical adaptive grid**
-("geohash for tables") described in
-[docs/architecture-evolution.md](docs/architecture-evolution.md) — read that
-before proposing structural changes. Progress against its phased plan:
+The current design reference is [docs/design.md](docs/design.md): logical
+regions mapped to packed segments, dense/sparse encodings, recent deltas and
+consistent versioned read views. The current engine pins per-table views.
+Packed segments and distinct dense/sparse encodings remain proposals. [docs/architecture-evolution.md](docs/architecture-evolution.md)
+records the earlier adaptive-grid plan. Progress against that historical plan:
 
 | Phase | Content | Status |
 |---|---|---|
@@ -732,7 +792,7 @@ auto-compaction. The 0.2 code review and its gap analysis live in
 [docs/review-0.2-code-review.md](docs/review-0.2-code-review.md).
 
 Operational backlog (not phase-bound): query-time Bloom consumption,
-formula-only candidate enumeration, fsync policy for chunk files, scheduled
+formula-only candidate enumeration, power-loss testing, scheduled
 GC, streaming reads (`RecordBatchStream`), configurable concurrency,
 group-commit for the WAL and broader filter/operator coverage. A SQL:2023 MDA
 (multi-dimensional array) syntax layer over the coordinate model remains an

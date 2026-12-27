@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 /// Statistics for a range dimension
 ///
-/// Tracks the global minimum and maximum values observed for a column,
-/// enabling efficient pruning of one-sided range queries (e.g., `timestamp > X`).
+/// Describes inserted values. Pending patches can exceed these bounds,
+/// so reads use the physical range geometry for pruning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RangeDimensionStats {
     /// Column name
@@ -31,7 +31,7 @@ impl RangeDimensionStats {
     pub fn update(&mut self, min: i64, max: i64, count: u64) {
         self.min_value = self.min_value.min(min);
         self.max_value = self.max_value.max(max);
-        self.count += count;
+        self.count = self.count.saturating_add(count);
     }
 
     /// Check if stats have been initialized with data

@@ -1,7 +1,7 @@
+use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
-use arrow::record_batch::RecordBatch;
 
 use super::patch_wal::{PatchWal, WalRecord};
 
@@ -19,13 +19,28 @@ pub struct PatchEntry {
 }
 
 type ChunkKey = Vec<u8>;
+pub(crate) type PatchMap = HashMap<ChunkKey, Vec<PatchEntry>>;
 
 pub struct PatchLog {
     patches: RwLock<HashMap<ChunkKey, Vec<PatchEntry>>>,
-    /// Write-ahead log: every mutation is appended (and fsynced) here before
-    /// touching the in-memory map. None = volatile log (v0 behavior, tests).
+    /// Patch appends and explicit clears are synced before publication.
+    /// File materialization retires patches in the catalog transaction.
+    /// None selects a volatile log for tests and in-memory use.
     /// Lock order is always `patches` then `wal`.
     wal: Option<Mutex<PatchWal>>,
+}
+
+impl Default for PatchLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn table_key(key: &[u8], prefix: &[u8], hot: &[u8]) -> bool {
+    key == hot
+        || key
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.iter().filter(|&&byte| byte == b':').count() == 1)
 }
 
 impl PatchLog {
@@ -38,11 +53,25 @@ impl PatchLog {
         }
     }
 
-    /// Durable log: replay the WAL at `path` into memory, then checkpoint it
-    /// (rewrite from live state) so superseded records don't accumulate
-    /// across restarts.
+    /// Open an exclusively owned standalone WAL, creating it if needed.
+    /// The lock survives checkpoints and is released on drop.
     pub fn with_wal(path: &Path) -> crate::Result<Self> {
-        let (wal, records) = PatchWal::open(path)?;
+        let log = Self::recover(path, None)?;
+        log.checkpoint()?;
+        Ok(log)
+    }
+
+    /// Replay without changing the existing file. Database recovery must
+    /// validate the catalog and legacy IDs before rewriting the WAL.
+    pub(crate) fn recover(
+        path: &Path,
+        catalog: Option<&crate::VersionCatalog>,
+    ) -> crate::Result<Self> {
+        let create = match catalog {
+            Some(catalog) => catalog.is_uninitialized()?,
+            None => true,
+        };
+        let (wal, records) = PatchWal::open(path, create)?;
 
         let mut map: HashMap<ChunkKey, Vec<PatchEntry>> = HashMap::new();
         for record in records {
@@ -66,20 +95,30 @@ impl PatchLog {
             }
         }
 
-        let log = Self {
+        // A crash between publishing files and trimming the WAL must not
+        // expose a buffered row both in Parquet and in the hot buffer.
+        if let Some(catalog) = catalog {
+            for (key, entries) in &mut map {
+                if let Some(tx) = catalog.materialized_through(key)? {
+                    entries.retain(|entry| entry.tx_id > tx);
+                }
+            }
+            map.retain(|_, entries| !entries.is_empty());
+        }
+
+        Ok(Self {
             patches: RwLock::new(map),
             wal: Some(Mutex::new(wal)),
-        };
-        log.checkpoint()?;
-        Ok(log)
+        })
     }
 
     /// Rewrite the WAL from the live in-memory entries (drops superseded
     /// records). No-op for volatile logs.
     pub fn checkpoint(&self) -> crate::Result<()> {
-        let map = self.patches.write().unwrap();
+        let map = self.patches.read().unwrap();
         if let Some(wal) = &self.wal {
-            let live = map.iter()
+            let live = map
+                .iter()
                 .flat_map(|(key, entries)| entries.iter().map(move |e| (key.as_slice(), e)));
             wal.lock().unwrap().rewrite(live)?;
         }
@@ -98,16 +137,79 @@ impl PatchLog {
     }
 
     pub fn record(&self, chunk_key: &[u8], tx_id: u64, op: PatchOp) -> crate::Result<()> {
-        let mut map = self.patches.write().unwrap();
-        // WAL first: if the append (or its fsync) fails, the patch is neither
-        // durable nor visible.
-        if let Some(wal) = &self.wal {
-            wal.lock().unwrap().append_patch(chunk_key, tx_id, &op)?;
+        self.record_batch(tx_id, vec![(chunk_key.to_vec(), op)])
+    }
+
+    /// The WAL and the in-memory map both publish the entire transaction
+    /// under one guard. No reader can acquire a prefix of a batch.
+    pub(crate) fn record_batch(
+        &self,
+        tx_id: u64,
+        ops: Vec<(ChunkKey, PatchOp)>,
+    ) -> crate::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
         }
-        let entries = map.entry(chunk_key.to_vec()).or_default();
-        let pos = entries.partition_point(|e| e.tx_id <= tx_id);
-        entries.insert(pos, PatchEntry { tx_id, op });
+        let mut map = self.patches.write().unwrap();
+        if let Some(wal) = &self.wal {
+            wal.lock().unwrap().append_batch(tx_id, &ops)?;
+            #[cfg(test)]
+            super::crash_tests::stop_at("wal_durable");
+        }
+        for (key, op) in ops {
+            let entries = map.entry(key).or_default();
+            let pos = entries.partition_point(|entry| entry.tx_id <= tx_id);
+            entries.insert(pos, PatchEntry { tx_id, op });
+        }
         Ok(())
+    }
+
+    /// The durable retirement point lives in the same catalog batch as
+    /// the versions. A checkpoint failure only leaves extra bytes to replay.
+    pub(crate) fn retire_materialized(&self, retired: &[(ChunkKey, u64)]) {
+        if retired.is_empty() {
+            return;
+        }
+        let mut map = self.patches.write().unwrap();
+        for (key, tx) in retired {
+            if let Some(entries) = map.get_mut(key) {
+                entries.retain(|e| e.tx_id > *tx);
+                if entries.is_empty() {
+                    map.remove(key);
+                }
+            }
+        }
+        if let Err(error) = self.maybe_truncate(&map) {
+            tracing::warn!(%error, "WAL checkpoint deferred after publishing files");
+        }
+    }
+
+    pub(crate) fn snapshot(&self, table: &str, tx: u64) -> PatchMap {
+        let prefix = format!("patch:{table}:");
+        let hot = crate::api::database::hot_buffer_key(table);
+        self.patches
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| table_key(k, prefix.as_bytes(), &hot))
+            .filter_map(|(k, entries)| {
+                let end = entries.partition_point(|e| e.tx_id <= tx);
+                (end > 0).then(|| (k.clone(), entries[..end].to_vec()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn table_counts(&self, table: &str) -> (usize, usize) {
+        let prefix = format!("patch:{table}:");
+        let hot = crate::api::database::hot_buffer_key(table);
+        self.patches
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| table_key(k, prefix.as_bytes(), &hot))
+            .fold((0, 0), |(sum, max), (_, entries)| {
+                (sum + entries.len(), max.max(entries.len()))
+            })
     }
 
     pub fn get_patches(&self, chunk_key: &[u8]) -> Vec<PatchEntry> {
@@ -118,30 +220,51 @@ impl PatchLog {
     pub fn get_patches_up_to(&self, chunk_key: &[u8], max_tx_id: u64) -> Vec<PatchEntry> {
         let map = self.patches.read().unwrap();
         map.get(chunk_key)
-            .map(|entries| entries.iter().filter(|e| e.tx_id <= max_tx_id).cloned().collect())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.tx_id <= max_tx_id)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     pub fn get_patches_after(&self, chunk_key: &[u8], after_tx_id: u64) -> Vec<PatchEntry> {
         let map = self.patches.read().unwrap();
         map.get(chunk_key)
-            .map(|entries| entries.iter().filter(|e| e.tx_id > after_tx_id).cloned().collect())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.tx_id > after_tx_id)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// Get patches with tx_id in (after_tx, up_to_tx] — used for stale cache delta
-    pub fn get_patches_between(&self, chunk_key: &[u8], after_tx: u64, up_to_tx: u64) -> Vec<PatchEntry> {
+    pub fn get_patches_between(
+        &self,
+        chunk_key: &[u8],
+        after_tx: u64,
+        up_to_tx: u64,
+    ) -> Vec<PatchEntry> {
         let map = self.patches.read().unwrap();
         map.get(chunk_key)
-            .map(|entries| entries.iter()
-                .filter(|e| e.tx_id > after_tx && e.tx_id <= up_to_tx)
-                .cloned().collect())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|e| e.tx_id > after_tx && e.tx_id <= up_to_tx)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     pub fn has_patches(&self, chunk_key: &[u8]) -> bool {
         let map = self.patches.read().unwrap();
-        map.get(chunk_key).map_or(false, |v| !v.is_empty())
+        map.get(chunk_key).is_some_and(|v| !v.is_empty())
     }
 
     pub fn max_tx_id(&self, chunk_key: &[u8]) -> Option<u64> {
@@ -151,28 +274,20 @@ impl PatchLog {
     }
 
     pub fn clear_patches(&self, chunk_key: &[u8]) -> crate::Result<()> {
-        let mut map = self.patches.write().unwrap();
-        if map.remove(chunk_key).is_some() {
-            if let Some(wal) = &self.wal {
-                wal.lock().unwrap().append_clear(chunk_key)?;
-            }
-            self.maybe_truncate(&map)?;
-        }
-        Ok(())
+        self.drain(chunk_key).map(|_| ())
     }
 
-    /// Atomically remove and return all patches for a key. Unlike a
-    /// get-then-clear pair, no patch recorded in between can be dropped
-    /// unseen — the split uses this to re-route in-flight patches.
+    /// Remove and return the patches only after the clear is durable.
     pub fn drain(&self, chunk_key: &[u8]) -> crate::Result<Vec<PatchEntry>> {
         let mut map = self.patches.write().unwrap();
-        let entries = map.remove(chunk_key).unwrap_or_default();
-        if !entries.is_empty() {
-            if let Some(wal) = &self.wal {
-                wal.lock().unwrap().append_clear(chunk_key)?;
-            }
-            self.maybe_truncate(&map)?;
+        if !map.contains_key(chunk_key) {
+            return Ok(vec![]);
         }
+        if let Some(wal) = &self.wal {
+            wal.lock().unwrap().append_clear(chunk_key)?;
+        }
+        let entries = map.remove(chunk_key).unwrap();
+        self.maybe_truncate(&map)?;
         Ok(entries)
     }
 

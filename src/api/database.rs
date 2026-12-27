@@ -1,32 +1,58 @@
 use arrow::array::RecordBatch;
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use crate::catalog::{VersionCatalog, HashRegistry};
+use crate::catalog::{HashRegistry, VersionCatalog};
 use crate::concurrency::CompactionLock;
-use crate::config::table_config::TableConfig;
+use crate::config::table_config::{RowIdStrategy, TableConfig};
 use crate::partitioning::{ColumnGroupMapper, DimensionMap, LevelMap, SplitAxis};
 use crate::query::{DirectExecutor, QueryBuilder};
 use crate::storage::ChunkCache;
-use crate::write::{BatchInserter, PatchLog, PatchOp, StreamInserter, StreamConfig};
-use crate::write::{AutoCompactionConfig, CompactionHandle, Compactor};
+use crate::write::{AutoCompactionConfig, CompactionHandle};
+use crate::write::{BatchInserter, PatchLog, StreamConfig, StreamInserter};
 use crate::{ChunkDbError, Result};
 
 /// Per-table state (read-only after creation)
 struct TableState {
     config: TableConfig,
+    chunks_id: DirectoryId,
     hash_registries: Vec<HashRegistry>,
     column_mapper: ColumnGroupMapper,
     /// Adaptive row grid refinement map (empty = pure level-0 fixed grid)
     level_map: Arc<LevelMap>,
     /// Local hash/range refinement tree layered inside each row leaf.
     dimension_map: Arc<DimensionMap>,
-    /// Serializes merge-on-write operations for this table. Without this,
-    /// concurrent writers can both read the same previous chunk version and
-    /// whichever catalog update lands last silently loses the other batch.
+    /// Serializes table writes, snapshot capture and garbage collection.
+    /// Queries release this guard before reading the pinned files.
     write_lock: Arc<Mutex<()>>,
+}
+
+// On case- or normalization-insensitive volumes distinct catalog names can
+// resolve to the same directory. Compare the filesystem's identity.
+#[cfg(unix)]
+type DirectoryId = (u64, u64);
+#[cfg(not(unix))]
+type DirectoryId = PathBuf;
+
+fn chunks_id(base: &Path, table: &str) -> Result<DirectoryId> {
+    let root = base.join(table);
+    let chunks = root.join("chunks");
+    let table_meta = std::fs::symlink_metadata(&root)?;
+    let meta = std::fs::symlink_metadata(&chunks)?;
+    if !table_meta.is_dir() || !meta.is_dir() {
+        return Err(ChunkDbError::Config(format!(
+            "expected real table and chunk directories for {table:?}"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    Ok(chunks.canonicalize()?)
 }
 
 /// Main database handle
@@ -49,6 +75,7 @@ fn build_table_state(
     config: TableConfig,
 ) -> Result<TableState> {
     config.validate()?;
+    let chunks_id = chunks_id(Path::new(&config.storage.base_path), &config.name)?;
 
     let hash_registries: Vec<HashRegistry> = config
         .partitioning
@@ -71,11 +98,15 @@ fn build_table_state(
         version_catalog.load_level_map(&config.name)?,
     )?);
 
-    let hash_base_buckets: Vec<u64> = config.partitioning.hash_dimensions
+    let hash_base_buckets: Vec<u64> = config
+        .partitioning
+        .hash_dimensions
         .iter()
         .map(|dimension| dimension.num_buckets)
         .collect();
-    let range_chunk_sizes: Vec<u64> = config.partitioning.range_dimensions
+    let range_chunk_sizes: Vec<u64> = config
+        .partitioning
+        .range_dimensions
         .iter()
         .map(|dimension| dimension.chunk_size)
         .collect();
@@ -87,6 +118,7 @@ fn build_table_state(
 
     Ok(TableState {
         config,
+        chunks_id,
         hash_registries,
         column_mapper,
         level_map,
@@ -100,6 +132,7 @@ impl ChunkDb {
     pub fn open(base_path: &str) -> Result<Self> {
         let base_path = PathBuf::from(base_path);
         std::fs::create_dir_all(&base_path)?;
+        let base_path = base_path.canonicalize()?;
 
         let catalog_path = base_path.join("catalog");
         let catalog_db = Arc::new(sled::open(&catalog_path)?);
@@ -110,20 +143,35 @@ impl ChunkDb {
         let table_names = version_catalog.list_tables()?;
 
         for table_name in table_names {
-            if let Some(config) = version_catalog.load_table_config(&table_name)? {
+            if let Some(mut config) = version_catalog.load_table_config(&table_name)? {
+                if config.name != table_name {
+                    return Err(ChunkDbError::Serialization(format!(
+                        "catalog name {table_name:?} differs from stored table name {:?}", config.name
+                    )));
+                }
+                config.storage.base_path = base_path.to_string_lossy().into_owned();
                 let table_state = build_table_state(&catalog_db, &version_catalog, config)?;
                 tables.insert(table_name, table_state);
+            }
+        }
+        let mut owners = HashMap::new();
+        for (name, state) in &tables {
+            if let Some(other) = owners.insert(&state.chunks_id, name) {
+                return Err(ChunkDbError::Config(format!(
+                    "tables {other:?} and {name:?} share the same chunk directory"
+                )));
             }
         }
 
         // Durable patch log: updates/deletes are WAL-backed and survive a
         // crash (replayed here); compaction/splits materialize and clear them.
-        let patch_log = Arc::new(PatchLog::with_wal(
+        let patch_log = Arc::new(PatchLog::recover(
             &base_path.join("wal").join("patches.wal"),
+            Some(&version_catalog),
         )?);
         let chunk_cache = Arc::new(ChunkCache::new(1024));
 
-        Ok(Self {
+        let db = Self {
             base_path,
             catalog_db,
             version_catalog,
@@ -131,23 +179,59 @@ impl ChunkDb {
             patch_log,
             chunk_cache,
             compaction_lock: Arc::new(CompactionLock::new()),
-        })
+        };
+        db.recover_row_ids()?;
+        db.patch_log.checkpoint()?;
+        Ok(db)
+    }
+
+    fn recover_row_ids(&self) -> Result<()> {
+        // A legacy database needs one pass over the ID columns. On subsequent
+        // opens only the live buffered inserts can be ahead of the catalog.
+        let scan = self.version_catalog.needs_row_id_scan()?;
+        let mut floor = 0;
+        for state in self.tables.values() {
+            if matches!(state.config.row_id_strategy, RowIdStrategy::Snowflake) {
+                floor = floor.max(self.build_inserter(state).recovered_id_floor(scan)?);
+            }
+        }
+        if scan {
+            self.version_catalog.finish_row_id_scan(floor)?;
+        } else {
+            self.version_catalog.observe_buffered_row_ids(floor);
+        }
+        Ok(())
     }
 
     /// Create a table from configuration
-    pub fn create_table(&mut self, config: TableConfig) -> Result<()> {
+    pub fn create_table(&mut self, mut config: TableConfig) -> Result<()> {
+        config.storage.base_path = self.base_path.to_string_lossy().into_owned();
+        config.validate()?;
         let table_name = config.name.clone();
-
-        // Create table directory
+        if let Some(current) = self.tables.get(&table_name) {
+            if current.config == config {
+                return Ok(());
+            }
+            return Err(ChunkDbError::Config(format!(
+                "table '{table_name}' already exists with a different configuration"
+            )));
+        }
+        // Claim a fresh physical directory. Reusing an existing one would
+        // let this table's GC remove files owned by another catalog entry.
         let table_path = self.base_path.join(&table_name);
-        std::fs::create_dir_all(table_path.join("chunks"))?;
-
-        let table_state = build_table_state(&self.catalog_db, &self.version_catalog, config.clone())?;
-        self.tables.insert(table_name, table_state);
-
-        // Persist table configuration to catalog
+        if let Err(error) = std::fs::create_dir(&table_path) {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(ChunkDbError::Config(format!(
+                    "table directory already in use for {table_name:?}"
+                )));
+            }
+            return Err(error.into());
+        }
+        std::fs::create_dir(table_path.join("chunks"))?;
+        let table_state =
+            build_table_state(&self.catalog_db, &self.version_catalog, config.clone())?;
         self.version_catalog.save_table_config(&config)?;
-
+        self.tables.insert(table_name, table_state);
         Ok(())
     }
 
@@ -159,10 +243,9 @@ impl ChunkDb {
 
     /// Get inserter for a table
     pub fn inserter(&self, table_name: &str) -> Result<BatchInserter> {
-        let table_state = self.tables.get(table_name)
-            .ok_or_else(|| crate::ChunkDbError::Config(
-                format!("Table '{}' not found", table_name)
-            ))?;
+        let table_state = self.tables.get(table_name).ok_or_else(|| {
+            crate::ChunkDbError::Config(format!("Table '{}' not found", table_name))
+        })?;
 
         Ok(self.build_inserter(table_state))
     }
@@ -189,8 +272,8 @@ impl ChunkDb {
 
     /// Buffered insert (hot buffer): the batch is fsynced to the WAL and
     /// immediately visible to queries, but not yet materialized to Parquet.
-    /// Much cheaper than `insert` (no merge-on-write); materialize with
-    /// `flush_hot_buffer` / `compact`, or via a `stream_inserter` threshold.
+    /// Buffered IDs must be new. Materialize with `flush_hot_buffer`,
+    /// `compact`, or a `stream_inserter` threshold.
     pub fn insert_buffered(&self, table_name: &str, batch: &RecordBatch) -> Result<u64> {
         let inserter = self.inserter(table_name)?;
         inserter.buffer_insert(batch)
@@ -210,11 +293,14 @@ impl ChunkDb {
     /// These are read-only after table creation — could be stored as Arc in TableState
     /// to avoid the clone overhead.
     pub fn create_executor(&self, table_name: &str) -> Result<DirectExecutor> {
-        let table_state = self.tables.get(table_name)
-            .ok_or_else(|| crate::ChunkDbError::Config(
-                format!("Table '{}' not found", table_name)
-            ))?;
+        let table_state = self.tables.get(table_name).ok_or_else(|| {
+            crate::ChunkDbError::Config(format!("Table '{}' not found", table_name))
+        })?;
 
+        // Capture the catalog and the entire patch set at a single boundary.
+        // The guard is released before any asynchronous Parquet reads.
+        let _guard = table_state.write_lock.lock().unwrap();
+        self.version_catalog.ensure_ready()?;
         let snapshot_tx_id = self.version_catalog.current_transaction_id();
 
         Ok(DirectExecutor::new(
@@ -241,78 +327,31 @@ impl ChunkDb {
 
     /// Delete rows by their __row_id values
     pub fn delete_rows(&self, table_name: &str, row_ids: &[u64]) -> Result<u64> {
-        let table_state = self.tables.get(table_name)
-            .ok_or_else(|| ChunkDbError::Config(format!("Table '{}' not found", table_name)))?;
-
-        // Cell patches only reach materialized rows — flush the hot buffer
-        // first so buffered rows can be deleted too.
-        self.flush_hot_buffer(table_name)?;
-
-        let tx_id = self.version_catalog.next_transaction_id()?;
-
-        // Group row_ids by leaf row cell. The routing guard stays alive until
-        // the patches are recorded: a concurrent split cannot mark this cell
-        // refined (and drain its patches) in between.
-        let router = table_state.level_map.routing();
-        let mut by_cell: HashMap<(u16, u64), Vec<u64>> = HashMap::new();
-        for &rid in row_ids {
-            let cell = router.route(rid);
-            by_cell.entry(cell).or_default().push(rid);
-        }
-
-        for ((level, bucket), ids) in by_cell {
-            let key = patch_key(table_name, level, bucket);
-            self.patch_log.record(&key, tx_id, PatchOp::Delete(ids))?;
-        }
-        drop(router);
-
-        Ok(tx_id)
+        self.inserter(table_name)?.delete_rows(row_ids)
     }
 
-    /// Update rows. The batch must contain __row_id (UInt64) and all columns of the table.
+    /// The batch must contain __row_id (UInt64) and all columns of the table.
     pub fn update_rows(&self, table_name: &str, batch: &RecordBatch) -> Result<u64> {
-        // Cell patches only reach materialized rows — flush the hot buffer
-        // first so buffered rows can be updated too.
-        self.flush_hot_buffer(table_name)?;
         self.inserter(table_name)?.update_rows(batch)
     }
 
-    /// Run compaction on all dirty chunks for a table. Also materializes the
-    /// hot buffer first, so "after compact everything lives in Parquet and
-    /// the WAL is empty" stays true.
+    /// Materialize buffered rows and compact all dirty chunks of a table.
     pub fn compact(&self, table_name: &str) -> Result<crate::write::CompactionResult> {
-        let table_state = self.tables.get(table_name)
-            .ok_or_else(|| ChunkDbError::Config(format!("Table '{}' not found", table_name)))?;
-        self.flush_hot_buffer(table_name)?;
-        let compactor = crate::write::Compactor::new(
-            &self.version_catalog,
-            &self.patch_log,
-            &self.chunk_cache,
-            &self.base_path,
-            &self.compaction_lock,
-            &table_state.config,
-        );
-        let mut result = {
-            // Compaction is a read/modify/write of the same base files as an
-            // insert. Sharing the table writer lock prevents either catalog
-            // update from silently winning over the other.
-            let _write_guard = table_state.write_lock.lock().unwrap();
-            compactor.compact_all(table_name)?
-        };
-        let rebalance = self.build_inserter(table_state).rebalance_underfilled()?;
-        result.cells_merged = rebalance.cells_merged;
-        Ok(result)
+        self.inserter(table_name)?.compact()
     }
 
     /// Coalesce underfilled local hash/range siblings without running patch
     /// compaction first. Cells with pending patches are skipped safely.
     pub fn rebalance(&self, table_name: &str) -> Result<crate::write::RebalanceResult> {
-        let table_state = self.tables.get(table_name)
+        let table_state = self
+            .tables
+            .get(table_name)
             .ok_or_else(|| ChunkDbError::Config(format!("Table '{}' not found", table_name)))?;
         self.build_inserter(table_state).rebalance_underfilled()
     }
 
-    /// Get a reference to the patch log (for advanced usage)
+    /// Get a reference to the patch log (for advanced usage). Cloned handles
+    /// keep the WAL exclusively locked, even after the database is dropped.
     pub fn patch_log(&self) -> &Arc<PatchLog> {
         &self.patch_log
     }
@@ -322,7 +361,8 @@ impl ChunkDb {
     /// orphans: superseded versions or pre-split parents.
     pub fn live_chunk_files(&self, table_name: &str) -> Result<Vec<String>> {
         let chunks = self.version_catalog.all_chunks(table_name)?;
-        Ok(chunks.iter()
+        Ok(chunks
+            .iter()
             .map(|(coord, version)| crate::storage::format_chunk_filename(coord, *version))
             .collect())
     }
@@ -330,12 +370,13 @@ impl ChunkDb {
     /// Inspect the currently persisted adaptive-grid shape without scanning
     /// Parquet data.
     pub fn adaptive_grid_stats(&self, table_name: &str) -> Result<AdaptiveGridStats> {
-        let table_state = self.tables.get(table_name)
+        let table_state = self
+            .tables
+            .get(table_name)
             .ok_or_else(|| ChunkDbError::Config(format!("Table '{}' not found", table_name)))?;
         let chunks = self.version_catalog.all_chunks(table_name)?;
-        let logical_cells: std::collections::HashSet<_> = chunks.iter()
-            .map(|(coord, _)| coord.cell())
-            .collect();
+        let logical_cells: std::collections::HashSet<_> =
+            chunks.iter().map(|(coord, _)| coord.cell()).collect();
         let dimension_snapshot = table_state.dimension_map.snapshot();
 
         let mut stats = AdaptiveGridStats {
@@ -350,55 +391,74 @@ impl ChunkDb {
                 SplitAxis::Hash(_) => stats.hash_splits += 1,
                 SplitAxis::Range(_) => stats.range_splits += 1,
             }
-            stats.max_hash_level = stats.max_hash_level
+            stats.max_hash_level = stats
+                .max_hash_level
                 .max(cell.hash_levels.iter().copied().max().unwrap_or(0));
-            stats.max_range_level = stats.max_range_level
+            stats.max_range_level = stats
+                .max_range_level
                 .max(cell.range_levels.iter().copied().max().unwrap_or(0));
         }
-        stats.max_row_level = chunks.iter()
+        stats.max_row_level = chunks
+            .iter()
             .map(|(coord, _)| coord.level)
             .max()
             .unwrap_or(0);
         for cell in logical_cells {
-            stats.max_hash_level = stats.max_hash_level
+            stats.max_hash_level = stats
+                .max_hash_level
                 .max(cell.hash_levels.iter().copied().max().unwrap_or(0));
-            stats.max_range_level = stats.max_range_level
+            stats.max_range_level = stats
+                .max_range_level
                 .max(cell.range_levels.iter().copied().max().unwrap_or(0));
         }
         Ok(stats)
     }
 
-    /// Delete orphaned chunk files: superseded versions and pre-split parents
-    /// no longer referenced by the catalog. Files younger than `min_age` are
-    /// kept — a concurrent insert writes its Parquet before registering it in
-    /// the catalog, so a fresh unreferenced file may simply not be committed
-    /// yet. Maintenance operation: a long-running query that snapshotted its
-    /// chunk list before the GC can fail if its files are collected under it.
-    pub fn collect_garbage(&self, table_name: &str, min_age: std::time::Duration) -> Result<GcResult> {
+    /// Reclaim unreferenced versions. Active executors pin their original
+    /// files independently of the minimum retention age.
+    pub fn collect_garbage(
+        &self,
+        table_name: &str,
+        min_age: std::time::Duration,
+    ) -> Result<GcResult> {
         use std::collections::HashSet;
 
+        let state = self
+            .tables
+            .get(table_name)
+            .ok_or_else(|| ChunkDbError::Config(format!("Table '{table_name}' not found")))?;
+        let _guard = state.write_lock.lock().unwrap();
         let chunks_dir = self.base_path.join(table_name).join("chunks");
-        if !chunks_dir.exists() {
-            return Ok(GcResult::default());
+        if chunks_id(&self.base_path, table_name)? != state.chunks_id {
+            return Err(ChunkDbError::Config(format!(
+                "chunk directory changed for table {table_name:?}, refusing garbage collection"
+            )));
         }
 
-        // Directory listing first, live set second: anything committed after
-        // the listing isn't in it, so it can't be deleted by mistake.
-        let entries: Vec<_> = std::fs::read_dir(&chunks_dir)?
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let live: HashSet<String> = self.live_chunk_files(table_name)?.into_iter().collect();
+        let entries: Vec<_> =
+            std::fs::read_dir(&chunks_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        let mut live: HashSet<String> = self.live_chunk_files(table_name)?.into_iter().collect();
+        for pinned in self.version_catalog.pinned_chunks(table_name) {
+            live.extend(
+                pinned.iter().map(|chunk| {
+                    crate::storage::format_chunk_filename(&chunk.coord, chunk.version)
+                }),
+            );
+        }
 
         let now = std::time::SystemTime::now();
         let mut result = GcResult::default();
 
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".parquet") || live.contains(&name) {
+            if live.contains(&name) || crate::storage::parse_chunk_filename(&name).is_err() {
                 continue;
             }
 
             let meta = entry.metadata()?;
-            let age = meta.modified().ok()
+            let age = meta
+                .modified()
+                .ok()
                 .and_then(|m| now.duration_since(m).ok())
                 .unwrap_or_default();
             if age < min_age {
@@ -416,13 +476,21 @@ impl ChunkDb {
 
     /// Create a streaming inserter that buffers small batches and flushes
     /// them to disk via BatchInserter (merge-on-write).
-    pub fn stream_inserter(&self, table_name: &str, config: StreamConfig) -> Result<StreamInserter> {
-        let table_state = self.tables.get(table_name)
+    pub fn stream_inserter(
+        &self,
+        table_name: &str,
+        config: StreamConfig,
+    ) -> Result<StreamInserter> {
+        let table_state = self
+            .tables
+            .get(table_name)
             .ok_or_else(|| ChunkDbError::Config(format!("Table '{}' not found", table_name)))?;
 
         // User-facing schema (without __row_id — BatchInserter generates it)
         let full_schema = table_state.config.arrow_schema();
-        let user_fields: Vec<_> = full_schema.fields().iter()
+        let user_fields: Vec<_> = full_schema
+            .fields()
+            .iter()
             .filter(|f| f.name() != "__row_id")
             .cloned()
             .collect();
@@ -435,55 +503,59 @@ impl ChunkDb {
 
     /// Start a background auto-compaction task for a table.
     /// Returns a handle to control the compaction loop (trigger, shutdown).
-    pub fn start_auto_compaction(&self, table_name: &str, config: AutoCompactionConfig) -> CompactionHandle {
+    pub fn start_auto_compaction(
+        &self,
+        table_name: &str,
+        config: AutoCompactionConfig,
+    ) -> CompactionHandle {
         let shutdown = Arc::new(AtomicBool::new(false));
         let trigger = Arc::new(tokio::sync::Notify::new());
 
         let s = shutdown.clone();
         let t = trigger.clone();
         let patch_log = self.patch_log.clone();
-        let chunk_cache = self.chunk_cache.clone();
-        let version_catalog = self.version_catalog.clone();
-        let base_path = self.base_path.clone();
-        let compaction_lock = self.compaction_lock.clone();
         let table = table_name.to_string();
-        let table_runtime = self.tables.get(table_name)
-            .map(|state| (state.config.clone(), state.write_lock.clone()));
+        let inserter = self.inserter(table_name);
+        let last_error = Arc::new(Mutex::new(None));
+        let status = last_error.clone();
 
         let join_handle = tokio::spawn(async move {
+            let inserter = match inserter {
+                Ok(inserter) => Arc::new(inserter),
+                Err(error) => {
+                    *status.lock().unwrap() = Some(error.to_string());
+                    return;
+                }
+            };
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(config.check_interval) => {},
                     _ = t.notified() => {},
                 }
-
                 if s.load(Ordering::Relaxed) {
                     break;
                 }
-
-                // Check if compaction is needed
-                let total = patch_log.total_entries();
-                if total >= config.max_total_patches {
-                    let Some((table_config, write_lock)) = table_runtime.as_ref() else {
-                        break;
+                let (total, largest) = patch_log.table_counts(&table);
+                if total > 0
+                    && (total >= config.max_total_patches
+                        || largest >= config.max_patches_per_chunk)
+                {
+                    let worker = inserter.clone();
+                    let outcome = tokio::task::spawn_blocking(move || worker.compact()).await;
+                    let error = match outcome {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(error)) => Some(error.to_string()),
+                        Err(error) => Some(error.to_string()),
                     };
-                    let compactor = Compactor::new(
-                        &version_catalog,
-                        &patch_log,
-                        &chunk_cache,
-                        &base_path,
-                        &compaction_lock,
-                        table_config,
-                    );
-                    let _ = {
-                        let _write_guard = write_lock.lock().unwrap();
-                        compactor.compact_all(&table)
-                    };
+                    if let Some(message) = &error {
+                        tracing::warn!(%table, %message, "automatic compaction failed");
+                    }
+                    *status.lock().unwrap() = error;
                 }
             }
         });
 
-        CompactionHandle::new(shutdown, trigger, join_handle)
+        CompactionHandle::with_status(shutdown, trigger, join_handle, last_error)
     }
 }
 

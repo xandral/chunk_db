@@ -1,20 +1,31 @@
+use crate::storage::ChunkInfo;
+use serde::{Deserialize, Serialize};
 use sled::Db;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
-use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use crate::partitioning::DimensionMapSnapshot;
-use crate::storage::chunk_coord::{CellCoordinate, ChunkCoordinate};
 use crate::catalog::range_stats::RangeDimensionStats;
 use crate::config::table_config::TableConfig;
+use crate::partitioning::DimensionMapSnapshot;
+use crate::storage::chunk_coord::{CellCoordinate, ChunkCoordinate};
 use crate::Result;
+
+const NEXT_ROW_ID: &str = "__next_row_id__";
+const ROW_IDS_RECONCILED: &str = "__snowflake_reconciled_v1__";
 
 /// Tracks the latest version for each chunk coordinate
 #[derive(Debug)]
 pub struct VersionCatalog {
     db: Db,
+    /// After an ambiguous catalog I/O failure the in-memory topology can
+    /// disagree with durable storage. Do not write or collect files until reopen.
+    recovery_required: AtomicBool,
+    /// Serialize allocation and persistence across writers on different tables.
+    allocation: Mutex<()>,
+    /// Readers keep old file versions alive, even across a zero-age GC.
+    pins: Mutex<HashMap<String, Vec<Weak<[ChunkInfo]>>>>,
     /// Global transaction counter
     next_txn_id: AtomicU64,
     /// Global row ID counter (Snowflake-like)
@@ -54,25 +65,20 @@ impl VersionCatalog {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let db = sled::open(path)?;
 
-        // Load or initialize transaction counter
-        let next_txn_id = match db.get("__next_txn_id__")? {
-            Some(bytes) => {
-                let arr: [u8; 8] = bytes.as_ref().try_into().unwrap_or([0u8; 8]);
-                AtomicU64::new(u64::from_be_bytes(arr))
-            }
-            None => AtomicU64::new(1),
+        let load = |key: &str, initial| -> Result<_> {
+            let value = db
+                .get(key)?
+                .map(|v| decode_version(&v))
+                .transpose()?
+                .unwrap_or(initial);
+            Ok(AtomicU64::new(value))
         };
-
-        // Load or initialize row ID counter
-        let next_row_id = match db.get("__next_row_id__")? {
-            Some(bytes) => {
-                let arr: [u8; 8] = bytes.as_ref().try_into().unwrap_or([0u8; 8]);
-                AtomicU64::new(u64::from_be_bytes(arr))
-            }
-            None => AtomicU64::new(0),  // Start from 0
-        };
-
+        let next_txn_id = load("__next_txn_id__", 1)?;
+        let next_row_id = load(NEXT_ROW_ID, 0)?;
         Ok(Self {
+            recovery_required: AtomicBool::new(false),
+            allocation: Mutex::new(()),
+            pins: Mutex::new(HashMap::new()),
             db,
             next_txn_id,
             next_row_id,
@@ -80,14 +86,56 @@ impl VersionCatalog {
         })
     }
 
+    pub(crate) fn is_uninitialized(&self) -> Result<bool> {
+        Ok(self.db.first()?.is_none())
+    }
+
+    pub(crate) fn needs_row_id_scan(&self) -> Result<bool> {
+        Ok(!self.db.contains_key(ROW_IDS_RECONCILED)? || !self.db.contains_key(NEXT_ROW_ID)?)
+    }
+
+    /// Old writers accepted explicit IDs without advancing the allocator.
+    /// Mark the one-time scan complete in the very same batch as the counter.
+    pub(crate) fn finish_row_id_scan(&self, floor: u64) -> Result<()> {
+        let _guard = self.allocation.lock().unwrap();
+        let next = self.next_row_id.load(Ordering::SeqCst).max(floor);
+        let mut batch = sled::Batch::default();
+        batch.insert(NEXT_ROW_ID, &next.to_be_bytes());
+        batch.insert(ROW_IDS_RECONCILED, &[1u8]);
+        self.install(batch)?;
+        self.next_row_id.store(next, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn ensure_ready(&self) -> Result<()> {
+        if self.recovery_required.load(Ordering::Acquire) {
+            return Err(crate::ChunkDbError::Serialization(
+                "catalog commit outcome unknown, reopen the database before continuing".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn install(&self, batch: sled::Batch) -> Result<()> {
+        self.ensure_ready()?;
+        if let Err(error) = self.db.apply_batch(batch).and_then(|_| self.db.flush()) {
+            self.recovery_required.store(true, Ordering::Release);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
     /// Generate next transaction ID (monotonically increasing)
     pub fn next_transaction_id(&self) -> Result<u64> {
-        let txn_id = self.next_txn_id.fetch_add(1, Ordering::SeqCst);
-
-        // Persist counter
-        self.db.insert("__next_txn_id__", &(txn_id + 1).to_be_bytes())?;
+        let _guard = self.allocation.lock().unwrap();
+        self.ensure_ready()?;
+        let txn_id = self.next_txn_id.load(Ordering::SeqCst);
+        let next = txn_id
+            .checked_add(1)
+            .ok_or_else(|| crate::ChunkDbError::Config("transaction ID space exhausted".into()))?;
+        self.db.insert("__next_txn_id__", &next.to_be_bytes())?;
+        self.next_txn_id.store(next, Ordering::SeqCst);
         self.db.flush()?;
-
         Ok(txn_id)
     }
 
@@ -97,10 +145,14 @@ impl VersionCatalog {
     }
 
     /// Get latest version for a coordinate in a specific table
-    pub fn get_latest_version(&self, table_name: &str, coord: &ChunkCoordinate) -> Result<Option<u64>> {
+    pub fn get_latest_version(
+        &self,
+        table_name: &str,
+        coord: &ChunkCoordinate,
+    ) -> Result<Option<u64>> {
         let key = self.coord_to_key(table_name, coord)?;
         if let Some(bytes) = self.db.get(&key)? {
-            return Ok(Some(decode_version(&bytes)));
+            return Ok(Some(decode_version(&bytes)?));
         }
 
         // A pre-adaptive coordinate has a different bincode key. Fall back
@@ -108,27 +160,63 @@ impl VersionCatalog {
         // legacy representation.
         if let Some(legacy_key) = self.legacy_coord_to_key(table_name, coord)? {
             if let Some(bytes) = self.db.get(legacy_key)? {
-                return Ok(Some(decode_version(&bytes)));
+                return Ok(Some(decode_version(&bytes)?));
             }
         }
         Ok(None)
     }
 
     /// Update version for a coordinate in a specific table
-    pub fn update_version(&self, table_name: &str, coord: &ChunkCoordinate, version: u64) -> Result<()> {
-        let key = self.coord_to_key(table_name, coord)?;
-        let mut batch = sled::Batch::default();
-        batch.insert(key, &version.to_be_bytes());
-        if let Some(legacy_key) = self.legacy_coord_to_key(table_name, coord)? {
-            batch.remove(legacy_key);
-        }
-        self.db.apply_batch(batch)?;
+    pub fn update_version(
+        &self,
+        table_name: &str,
+        coord: &ChunkCoordinate,
+        version: u64,
+    ) -> Result<()> {
+        self.publish_chunks(table_name, &[(coord.clone(), version)], &[])
+    }
 
-        let mut index = self.chunk_index.write().unwrap();
-        if let Some(table_index) = index.get_mut(table_name) {
-            table_index.insert(coord.clone(), version);
+    /// Install all physical groups and their WAL retirement points in one
+    /// durable catalog transaction. All corresponding files are synced first.
+    pub(crate) fn publish_chunks(
+        &self,
+        table_name: &str,
+        versions: &[(ChunkCoordinate, u64)],
+        retired: &[(Vec<u8>, u64)],
+    ) -> Result<()> {
+        self.publish_insert(table_name, versions, retired, None)
+    }
+
+    /// A direct insert or flush that introduces explicit Snowflake IDs must
+    /// publish the allocator floor together with the files that contain them.
+    pub(crate) fn publish_insert(
+        &self,
+        table_name: &str,
+        versions: &[(ChunkCoordinate, u64)],
+        retired: &[(Vec<u8>, u64)],
+        row_id_floor: Option<u64>,
+    ) -> Result<()> {
+        let mut batch = sled::Batch::default();
+        for (key, tx) in retired {
+            batch.insert(materialized_key(key), &tx.to_be_bytes());
+        }
+        let _guard = row_id_floor.map(|_| self.allocation.lock().unwrap());
+        let next = row_id_floor.map(|floor| self.next_row_id.load(Ordering::SeqCst).max(floor));
+        if let Some(next) = next {
+            batch.insert(NEXT_ROW_ID, &next.to_be_bytes());
+        }
+        self.commit_grid_change(table_name, &[], versions, None, None, batch)?;
+        if let Some(next) = next {
+            self.next_row_id.store(next, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    pub(crate) fn materialized_through(&self, key: &[u8]) -> Result<Option<u64>> {
+        self.db
+            .get(materialized_key(key))?
+            .map(|v| decode_version(&v))
+            .transpose()
     }
 
     /// Load a table's coordinates from sled into the in-memory index (once).
@@ -139,6 +227,7 @@ impl VersionCatalog {
     /// the freshly loaded entry — no update can fall between the scan and the
     /// conditional in-memory maintenance.
     fn ensure_index_loaded(&self, table_name: &str) -> Result<()> {
+        self.ensure_ready()?;
         {
             let index = self.chunk_index.read().unwrap();
             if index.contains_key(table_name) {
@@ -153,9 +242,24 @@ impl VersionCatalog {
 
         let mut table_index: HashMap<ChunkCoordinate, u64> = HashMap::new();
         let prefix = format!("__chunk__{}__", table_name);
+        // Old catalog keys join table and binary coordinate with "__".
+        // A registered table with a longer name can share this exact prefix.
+        // Match a full, valid coordinate suffix before skipping another table.
+        let nested: Vec<_> = self
+            .list_tables()?
+            .into_iter()
+            .map(|name| format!("__chunk__{name}__"))
+            .filter(|other| other.len() > prefix.len() && other.starts_with(&prefix))
+            .collect();
 
         for item in self.db.scan_prefix(prefix.as_bytes()) {
             let (key, value) = item?;
+            if nested.iter().any(|other| {
+                key.strip_prefix(other.as_bytes())
+                    .is_some_and(|tail| decode_coordinate(tail).is_ok())
+            }) {
+                continue;
+            }
             let coord_bytes = &key[prefix.len()..];
             let coord = decode_coordinate(coord_bytes).map_err(|e| {
                 crate::ChunkDbError::Serialization(format!(
@@ -163,8 +267,7 @@ impl VersionCatalog {
                     table_name, e
                 ))
             })?;
-            let arr: [u8; 8] = value.as_ref().try_into().unwrap_or([0u8; 8]);
-            let version = u64::from_be_bytes(arr);
+            let version = decode_version(&value)?;
             table_index
                 .entry(coord)
                 .and_modify(|existing| *existing = (*existing).max(version))
@@ -180,9 +283,32 @@ impl VersionCatalog {
     pub fn all_chunks(&self, table_name: &str) -> Result<Vec<(ChunkCoordinate, u64)>> {
         self.ensure_index_loaded(table_name)?;
         let index = self.chunk_index.read().unwrap();
-        Ok(index.get(table_name)
+        Ok(index
+            .get(table_name)
             .map(|m| m.iter().map(|(c, &v)| (c.clone(), v)).collect())
             .unwrap_or_default())
+    }
+
+    /// Called with the table writer lock held, like GC. The weak registry
+    /// does not prolong a snapshot after the last executor is dropped.
+    pub(crate) fn pin_chunks(&self, table: &str) -> Result<Arc<[ChunkInfo]>> {
+        let chunks: Arc<[ChunkInfo]> = self
+            .all_chunks(table)?
+            .into_iter()
+            .map(|(coord, version)| ChunkInfo { coord, version })
+            .collect();
+        let mut pins = self.pins.lock().unwrap();
+        let readers = pins.entry(table.to_owned()).or_default();
+        readers.retain(|reader| reader.strong_count() > 0);
+        readers.push(Arc::downgrade(&chunks));
+        Ok(chunks)
+    }
+
+    pub(crate) fn pinned_chunks(&self, table: &str) -> Vec<Arc<[ChunkInfo]>> {
+        let mut pins = self.pins.lock().unwrap();
+        let readers = pins.entry(table.to_owned()).or_default();
+        readers.retain(|reader| reader.strong_count() > 0);
+        readers.iter().filter_map(Weak::upgrade).collect()
     }
 
     /// Coordinates (with versions) of one row cell — every hash/range/column
@@ -196,11 +322,14 @@ impl VersionCatalog {
     ) -> Result<Vec<(ChunkCoordinate, u64)>> {
         self.ensure_index_loaded(table_name)?;
         let index = self.chunk_index.read().unwrap();
-        Ok(index.get(table_name)
-            .map(|m| m.iter()
-                .filter(|(c, _)| c.level == level && c.row_bucket == row_bucket)
-                .map(|(c, &v)| (c.clone(), v))
-                .collect())
+        Ok(index
+            .get(table_name)
+            .map(|m| {
+                m.iter()
+                    .filter(|(c, _)| c.level == level && c.row_bucket == row_bucket)
+                    .map(|(c, &v)| (c.clone(), v))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -212,11 +341,14 @@ impl VersionCatalog {
     ) -> Result<Vec<(ChunkCoordinate, u64)>> {
         self.ensure_index_loaded(table_name)?;
         let index = self.chunk_index.read().unwrap();
-        Ok(index.get(table_name)
-            .map(|m| m.iter()
-                .filter(|(coord, _)| coord.cell() == *cell)
-                .map(|(coord, &version)| (coord.clone(), version))
-                .collect())
+        Ok(index
+            .get(table_name)
+            .map(|m| {
+                m.iter()
+                    .filter(|(coord, _)| coord.cell() == *cell)
+                    .map(|(coord, &version)| (coord.clone(), version))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -238,6 +370,7 @@ impl VersionCatalog {
             children,
             Some(level_map_snapshot),
             None,
+            sled::Batch::default(),
         )
     }
 
@@ -258,6 +391,7 @@ impl VersionCatalog {
             children,
             Some(level_map_snapshot),
             Some(dimension_map_snapshot),
+            sled::Batch::default(),
         )
     }
 
@@ -276,6 +410,7 @@ impl VersionCatalog {
             children,
             None,
             Some(dimension_map_snapshot),
+            sled::Batch::default(),
         )
     }
 
@@ -294,6 +429,7 @@ impl VersionCatalog {
             parents,
             None,
             Some(dimension_map_snapshot),
+            sled::Batch::default(),
         )
     }
 
@@ -304,9 +440,8 @@ impl VersionCatalog {
         children: &[(ChunkCoordinate, u64)],
         level_map_snapshot: Option<&[(u16, u64)]>,
         dimension_map_snapshot: Option<&DimensionMapSnapshot>,
+        mut batch: sled::Batch,
     ) -> Result<()> {
-        let mut batch = sled::Batch::default();
-
         for parent in parents {
             batch.remove(self.coord_to_key(table_name, parent)?);
             if let Some(legacy_key) = self.legacy_coord_to_key(table_name, parent)? {
@@ -314,7 +449,10 @@ impl VersionCatalog {
             }
         }
         for (child, version) in children {
-            batch.insert(self.coord_to_key(table_name, child)?, &version.to_be_bytes());
+            batch.insert(
+                self.coord_to_key(table_name, child)?,
+                &version.to_be_bytes(),
+            );
             if let Some(legacy_key) = self.legacy_coord_to_key(table_name, child)? {
                 batch.remove(legacy_key);
             }
@@ -333,8 +471,11 @@ impl VersionCatalog {
             batch.insert(dm_key.as_bytes(), dm_bytes);
         }
 
-        self.db.apply_batch(batch)?;
-        self.db.flush()?;
+        #[cfg(test)]
+        crate::write::crash_tests::stop_at("before_catalog");
+        self.install(batch)?;
+        #[cfg(test)]
+        crate::write::crash_tests::stop_at("catalog_durable");
 
         let mut index = self.chunk_index.write().unwrap();
         if let Some(table_index) = index.get_mut(table_name) {
@@ -406,8 +547,12 @@ impl VersionCatalog {
     }
 
     /// Get range statistics for a table/column
-    pub fn get_range_stats(&self, table: &str, column: &str) -> Result<Option<RangeDimensionStats>> {
-        let key = format!("__range_stats__{}_{}", table, column);
+    pub fn get_range_stats(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<Option<RangeDimensionStats>> {
+        let key = format!("__range_v2__{}:{table}:{column}", table.len());
         match self.db.get(key.as_bytes())? {
             Some(bytes) => {
                 let stats: RangeDimensionStats = bincode::deserialize(&bytes)
@@ -419,8 +564,13 @@ impl VersionCatalog {
     }
 
     /// Update range statistics for a table/column
-    pub fn update_range_stats(&self, table: &str, column: &str, stats: &RangeDimensionStats) -> Result<()> {
-        let key = format!("__range_stats__{}_{}", table, column);
+    pub fn update_range_stats(
+        &self,
+        table: &str,
+        column: &str,
+        stats: &RangeDimensionStats,
+    ) -> Result<()> {
+        let key = format!("__range_v2__{}:{table}:{column}", table.len());
         let bytes = bincode::serialize(stats)
             .map_err(|e| crate::ChunkDbError::Serialization(e.to_string()))?;
         self.db.insert(key.as_bytes(), bytes)?;
@@ -429,7 +579,7 @@ impl VersionCatalog {
 
     /// Get all range stats for a table
     pub fn get_all_range_stats(&self, table: &str) -> Result<Vec<RangeDimensionStats>> {
-        let prefix = format!("__range_stats__{}_", table);
+        let prefix = format!("__range_v2__{}:{table}:", table.len());
         let mut results = vec![];
 
         for item in self.db.scan_prefix(prefix.as_bytes()) {
@@ -464,9 +614,9 @@ impl VersionCatalog {
         let key = format!("__table_config__{}", config.name);
         let bytes = bincode::serialize(config)
             .map_err(|e| crate::ChunkDbError::Serialization(e.to_string()))?;
-        self.db.insert(key.as_bytes(), bytes)?;
-        self.db.flush()?;
-        Ok(())
+        let mut batch = sled::Batch::default();
+        batch.insert(key.as_bytes(), bytes);
+        self.install(batch)
     }
 
     /// Load table configuration
@@ -487,31 +637,59 @@ impl VersionCatalog {
         Ok(())
     }
 
-
     /// Allocate a batch of sequential row IDs (Snowflake strategy).
     ///
     /// Persists the counter to disk after every allocation, ensuring
     /// crash safety: no IDs can be reused after recovery.
     pub fn allocate_row_ids(&self, count: u64) -> Result<u64> {
-        let start_id = self.next_row_id.fetch_add(count, Ordering::SeqCst);
-        self.db.insert("__next_row_id__", &(start_id + count).to_be_bytes())?;
+        let _guard = self.allocation.lock().unwrap();
+        self.ensure_ready()?;
+        let start_id = self.next_row_id.load(Ordering::SeqCst);
+        let next = start_id
+            .checked_add(count)
+            .ok_or_else(|| crate::ChunkDbError::Config("row ID space exhausted".into()))?;
+        self.advance_row_id(next)?;
         Ok(start_id)
+    }
+
+    /// Buffered IDs are durable in the hot WAL until publish_insert moves
+    /// their floor into the catalog. Replay restores this bound on every open.
+    pub(crate) fn observe_buffered_row_ids(&self, floor: u64) {
+        let _guard = self.allocation.lock().unwrap();
+        self.next_row_id.fetch_max(floor, Ordering::SeqCst);
+    }
+
+    fn advance_row_id(&self, next: u64) -> Result<()> {
+        self.db.insert(NEXT_ROW_ID, &next.to_be_bytes())?;
+        self.next_row_id.store(next, Ordering::SeqCst);
+        self.db.flush()?;
+        Ok(())
     }
 }
 
+fn materialized_key(key: &[u8]) -> Vec<u8> {
+    [b"__materialized__".as_slice(), key].concat()
+}
+
 fn decode_coordinate(bytes: &[u8]) -> std::result::Result<ChunkCoordinate, bincode::Error> {
-    match bincode::deserialize::<ChunkCoordinate>(bytes) {
+    use bincode::Options;
+    let options = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes();
+    match options.deserialize::<ChunkCoordinate>(bytes) {
         Ok(coord) => Ok(coord),
-        Err(new_error) => match bincode::deserialize::<LegacyChunkCoordinate>(bytes) {
+        Err(new_error) => match options.deserialize::<LegacyChunkCoordinate>(bytes) {
             Ok(legacy) => Ok(legacy.into()),
             Err(_) => Err(new_error),
         },
     }
 }
 
-fn decode_version(bytes: &[u8]) -> u64 {
-    let arr: [u8; 8] = bytes.try_into().unwrap_or([0u8; 8]);
-    u64::from_be_bytes(arr)
+fn decode_version(bytes: &[u8]) -> Result<u64> {
+    let arr = bytes.try_into().map_err(|_| {
+        crate::ChunkDbError::Serialization("invalid catalog version or counter".into())
+    })?;
+    Ok(u64::from_be_bytes(arr))
 }
 
 #[cfg(test)]

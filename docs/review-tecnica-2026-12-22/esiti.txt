@@ -1,0 +1,109 @@
+ChunkDB · Esiti della review del 22 dicembre 2026
+Copia locale su 0b63847965543782b055e14a3fc148ba0e05bf66, macOS ARM64
+Rust e Cargo 1.96.1, due thread Rayon, feature predefinite, --locked --offline
+Riepiloghi ed estratti. Omessi build, directory temporanee e stack dei test.
+
+Suite ripetuta da riproduci.py suite
+debug · 78 libreria, 42 integrazione, 20 esempi, 140 superati, 0 falliti
+release · 78 libreria, 42 integrazione, 20 esempi, 140 superati, 0 falliti
+25 prove e 4 controprove del 21 dicembre · 29 superate, 0 fallite
+Clippy · 11 avvisi sulla libreria, nessun errore
+
+htap_atomic --strict
+adaptive=false leaves=64 row_splits=0
+spanning=4 racing_reads=5 partial=0 old_initial=0 old_before_compact=0 old_after_compact=0 reopened=4
+adaptive=true leaves=64 row_splits=63
+spanning=4 racing_reads=5 partial=0 old_initial=0 old_before_compact=0 old_after_compact=0 reopened=4
+
+htap_counterexamples --strict
+empty_filter warm=false hits=0 totals=(2, 31) expected_hits=0 expected_totals=(2, 31)
+empty_filter warm=true hits=0 totals=(2, 31) expected_hits=0 expected_totals=(2, 31)
+flush old=(10, 10) expected_old=(10, 10) current=(2, 45) expected_current=(2, 45)
+reinsert before=(1, 35) compacted_reopened=(1, 35) expected_each=(1, 35)
+recovery patches=16 expected=16 totals=(16, 0) all_rows=true
+recovery patches=0 expected=0 totals=(16, 0) all_rows=true
+recovery patches=0 expected=0 totals=(16, 0) all_rows=true
+recovery patches=0 expected=0 totals=(16, 0) all_rows=true
+recovery patches=0 expected=0 totals=(16, 0) all_rows=true
+recovery patches=16 expected=16 totals=(16, 0) all_rows=true
+
+Contratti aggiuntivi · 4 esecuzioni release e 1 debug, incluso riproduci.py prove
+oggi-1 · test result: FAILED. 4 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out
+oggi-2 · test result: FAILED. 4 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out
+oggi-3 · test result: FAILED. 4 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out
+oggi-debug · test result: FAILED. 4 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out
+riproduci-prove · test result: FAILED. 4 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out
+
+Uscita di riproduci.py prove · 101
+Estratto dei test in release
+test checkpoint_di_un_handle_precedente_non_deve_scartare_i_nuovi_commit ... checkpoint=Ok(()) prima=[(0, 35)] dopo=[(0, 10)]
+test chiave_piccola_accettata_deve_essere_utilizzabile ...
+called `Result::unwrap()` on an `Err` value: Config("Primary key column 'id' must be Int64, UInt64, Int32, UInt32, or Utf8, got Int16")
+test controllo_checkpoint_della_sessione_corrente ... ok
+test controllo_gc_con_directory_distinte ... ok
+test controllo_nuovo_archivio_id_esplicito ... ok
+test gc_isola_le_tabelle_sullo_stesso_volume ... nomi_equivalenti_sul_volume=true
+rimossi=1 lettore=Err(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })) riapertura=Err(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })) seconda=Ok(20)
+test lotto_respinto_non_esaurisce_altre_tabelle ... rifiutato=Err(Config("buffered insert would replace an existing ID")) altra_tabella=Err(Config("row ID space exhausted")) dopo_riapertura=Err(Config("row ID space exhausted"))
+test migrazione_controllo_id_generato ... origine=auto buffered=false prima=[(0, 10)] scrittura=Ok(2) ora=[(0, 10), (1, 20)] flush=Ok(None) riapertura=[(0, 10), (1, 20)]
+test migrazione_id_esplicito_nel_wal ... origine=hot buffered=false prima=[(0, 10)] scrittura=Ok(3) ora=[(0, 20)] flush=Ok(None) riapertura=[(0, 20)]
+test migrazione_id_esplicito_poi_buffer ... origine=disk buffered=true prima=[(0, 10)] scrittura=Ok(2) ora=[(0, 10), (0, 20)] flush=Ok(Some(3)) riapertura=[(0, 20)]
+test migrazione_id_esplicito_su_disco ... origine=disk buffered=false prima=[(0, 10)] scrittura=Ok(2) ora=[(0, 20)] flush=Ok(None) riapertura=[(0, 20)]
+test wal_mancante_non_deve_dare_una_lettura_vecchia ... WAL assente: prima=[(0, 35)] riapertura=Ok([(0, 10)]) nuovo_file=Ok(0)
+
+Contratti falliti nelle cinque ripetizioni
+checkpoint_di_un_handle_precedente_non_deve_scartare_i_nuovi_commit
+chiave_piccola_accettata_deve_essere_utilizzabile
+gc_isola_le_tabelle_sullo_stesso_volume
+lotto_respinto_non_esaurisce_altre_tabelle
+migrazione_id_esplicito_nel_wal
+migrazione_id_esplicito_poi_buffer
+migrazione_id_esplicito_su_disco
+wal_mancante_non_deve_dare_una_lettura_vecchia
+
+Esperimento sulle suddivisioni · ogni gruppo verifica 32 riaperture
+originale, primo giro
+test ordine_split ... (file, nodi riga, nodi hash) -> frequenze {(4, 1, 0): 15, (6, 1, 2): 17}
+originale
+test ordine_split ... (file, nodi riga, nodi hash) -> frequenze {(4, 1, 0): 10, (6, 1, 2): 22}
+prima hash 1
+test ordine_split ... (file, nodi riga, nodi hash) -> frequenze {(4, 1, 0): 32}
+prima hash 0
+test ordine_split ... (file, nodi riga, nodi hash) -> frequenze {(6, 1, 2): 32}
+
+Manutenzione · byte rimossi al GC dopo il rilascio delle viste e byte del WAL riaperto
+viste=0 altra=false rilasciati=0 byte=0 wal_riaperto=0
+viste=0 altra=true rilasciati=0 byte=0 wal_riaperto=2359
+viste=1 altra=true rilasciati=16 byte=1170646 wal_riaperto=2359
+viste=8 altra=true rilasciati=128 byte=9365248 wal_riaperto=2359
+
+Letture e misure · prima serie
+allarme.csv · 36 osservazioni
+ingombri.csv · 36 osservazioni
+layout.csv · 60 osservazioni
+controllo.csv · 160 osservazioni
+
+Replica delle misure di allarme e manutenzione
+allarme-ripetizione.csv · 36 osservazioni, stessi conteggi e byte
+ingombri.csv · 36 osservazioni, risultato identico byte per byte
+
+SHA-256 · file usati come riferimenti, oltre alle 51 impronte del 21 dicembre
+b65614428cd9f8845e85c5dc2eb49e2ecb8ad3e51598853039531f240c019196  docs/review-generale-2026-12-21/esiti-correzioni.txt
+c79089e262ee0e7bbfdbcb692b4bd604a2be604426043d53d63461f16e7b712e  examples/decisive_layout_benchmark.rs
+4b17780a6399527b17a5331de04eff6b95f4258a62970fadc2a4c1ed70f83036  docs/review-generale-2026-12-21/confronto-motore.csv
+319385a0641475f1483ebf6b69c4eb1e39ed0f124e3854de056f0123040ddac0  benchmarks/results/decisive_full_phase3.csv
+5b65f50caad1cb71da92656be21907cfd4767ecd5f6ffec2bd6df5057572154e  benchmarks/results/telemetry_history_20261218.csv
+
+SHA-256 · allegati della review del 22 dicembre
+38be66069759ed1c4b33291c897ea171e8d78127fd14826bea0e4ea49ef54c35  docs/review-tecnica-2026-12-22/allarme-ripetizione.csv
+4a3b9adb96228b9917df833c9eec10fcca1c9c6e106f9e347b24b3d7353d2d08  docs/review-tecnica-2026-12-22/allarme.csv
+ea622d677f98f2e4030215cd2a5de4e34861a770a626d214b5277b459f70712f  docs/review-tecnica-2026-12-22/allarme.rs
+19c254839556a59860d2d4fafc6b89f498f3150cce45a160122d524d37fdbc12  docs/review-tecnica-2026-12-22/controllo.csv
+ba89d74f2bd699cfa57a9eb108aec6c556d2d60b0280fff979f13d86278c5247  docs/review-tecnica-2026-12-22/crea_legacy.rs
+e426d36c9f2591c76ddbc9fd9e2809792311992c1387da9ab5f3af81364c8e96  docs/review-tecnica-2026-12-22/ingombri.csv
+e327e57a3122ad72716813527812981e5ec19501b27e40c2e9637a4feeadbae2  docs/review-tecnica-2026-12-22/layout.csv
+5cdb9c8a9af90dc54615b473d45d2926d24d5e9f508e98d3c4b6a88cdbc23619  docs/review-tecnica-2026-12-22/layout.rs
+482307925e15d39518728a0928874bf0d95d11873c74bb3ccc5a09d5f8c7c0f6  docs/review-tecnica-2026-12-22/manutenzione.rs
+0a980f2c9d540b499bd4b3e8a7df323db61997b4695f441782eff8399715c033  docs/review-tecnica-2026-12-22/ordine.rs
+2ef5750d0fc6278d485540e161e3487139b3a57be94f5a6888e32c651a555e2d  docs/review-tecnica-2026-12-22/prove.rs
+3bc12939c8bf3a60230e651dc15afe01a49effda8ea6defa38517e4af298facf  docs/review-tecnica-2026-12-22/riproduci.py

@@ -1,5 +1,5 @@
-use arrow::record_batch::RecordBatch;
 use arrow::datatypes::SchemaRef;
+use arrow::record_batch::RecordBatch;
 
 use crate::write::batch_insert::BatchInserter;
 
@@ -9,7 +9,9 @@ pub struct StreamConfig {
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { buffer_capacity: 10_000 }
+        Self {
+            buffer_capacity: 10_000,
+        }
     }
 }
 
@@ -29,11 +31,7 @@ pub struct StreamInserter {
 }
 
 impl StreamInserter {
-    pub fn new(
-        schema: SchemaRef,
-        inserter: BatchInserter,
-        config: StreamConfig,
-    ) -> Self {
+    pub fn new(schema: SchemaRef, inserter: BatchInserter, config: StreamConfig) -> Self {
         Self {
             _schema: schema,
             buffered_rows: 0,
@@ -47,10 +45,17 @@ impl StreamInserter {
     /// Buffer a batch: durable and queryable on return. Materializes to
     /// Parquet once the row threshold is crossed.
     pub fn write(&mut self, batch: &RecordBatch) -> crate::Result<Option<u64>> {
-        self.inserter.buffer_insert(batch)?;
+        let tx_id = self.inserter.buffer_insert(batch)?;
         self.buffered_rows += batch.num_rows();
         if self.buffered_rows >= self.config.buffer_capacity {
-            return self.flush();
+            // Callers should retry only the flush. Replaying a write here
+            // could insert the same measurement with a second generated ID.
+            return self
+                .flush()
+                .map_err(|source| crate::ChunkDbError::BufferedCommit {
+                    tx_id,
+                    source: Box::new(source),
+                });
         }
         Ok(None)
     }

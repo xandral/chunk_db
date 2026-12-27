@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::catalog::{HashRegistry, VersionCatalog, RangeDimensionStats};
-use crate::config::table_config::{TableConfig, RowIdStrategy};
+use crate::catalog::{HashRegistry, VersionCatalog};
+use crate::config::table_config::{RowIdStrategy, TableConfig};
 use crate::partitioning::{
     cell_row_range, i64_to_ordered_u64, range_bucket_overlaps, ColumnGroupMapper,
 };
@@ -31,9 +31,9 @@ impl<'a> PredicateExtractor<'a> {
                 if filter.column == dim.column {
                     if let FilterValue::Int(val) = filter.value {
                         match filter.op {
-                            FilterOp::Gt => min_val = min_val.max(val + 1),
+                            FilterOp::Gt => min_val = min_val.max(val.saturating_add(1)),
                             FilterOp::GtEq => min_val = min_val.max(val),
-                            FilterOp::Lt => max_val = max_val.min(val - 1),
+                            FilterOp::Lt => max_val = max_val.min(val.saturating_sub(1)),
                             FilterOp::LtEq => max_val = max_val.min(val),
                             FilterOp::Eq => {
                                 min_val = val;
@@ -56,10 +56,7 @@ impl<'a> PredicateExtractor<'a> {
     /// Extract equality predicates for hash dimensions
     /// Returns (dimension_index, column_name, FilterValue) tuples preserving
     /// both type information and the configured dimension position.
-    pub fn extract_hash_predicates(
-        &self,
-        filters: &[Filter],
-    ) -> Vec<(usize, String, FilterValue)> {
+    pub fn extract_hash_predicates(&self, filters: &[Filter]) -> Vec<(usize, String, FilterValue)> {
         let mut predicates = vec![];
 
         for (dim_idx, dim) in self.config.partitioning.hash_dimensions.iter().enumerate() {
@@ -87,17 +84,33 @@ pub fn prune_chunks(
 ) -> Result<Vec<ChunkInfo>> {
     // 1. Get all chunks from catalog for this table
     let all_chunks = catalog.all_chunks(&config.name)?;
-    let mut candidates: Vec<ChunkInfo> = all_chunks.into_iter()
+    let chunks: Vec<ChunkInfo> = all_chunks
+        .into_iter()
         .map(|(coord, version)| ChunkInfo { coord, version })
         .collect();
 
-    let extractor = PredicateExtractor::new(config);
+    prune_snapshot(
+        config,
+        &chunks,
+        hash_registries,
+        column_mapper,
+        filters,
+        projection.map(Vec::as_slice),
+        schema,
+    )
+}
 
-    // Load range stats for bounding unbounded queries
-    let range_stats = catalog.get_all_range_stats(&config.name)?;
-    let stats_map: HashMap<String, &RangeDimensionStats> = range_stats.iter()
-        .map(|s| (s.column.clone(), s))
-        .collect();
+pub(crate) fn prune_snapshot(
+    config: &TableConfig,
+    chunks: &[ChunkInfo],
+    hash_registries: &[HashRegistry],
+    column_mapper: &ColumnGroupMapper,
+    filters: &[Filter],
+    projection: Option<&[usize]>,
+    schema: &arrow::datatypes::Schema,
+) -> Result<Vec<ChunkInfo>> {
+    let mut candidates = chunks.to_vec();
+    let extractor = PredicateExtractor::new(config);
 
     // 2. Row bucket pruning (implicit range dimension based on primary key)
     // When row_id_strategy = SingleColumn(col), row_bucket = col_value / chunk_rows
@@ -107,12 +120,14 @@ pub fn prune_chunks(
         let mut max_val = i64::MAX;
 
         for filter in filters {
-            if &filter.column == pk_col {
+            if &filter.column == pk_col
+                && schema.field_with_name(pk_col)?.data_type().is_signed_integer()
+            {
                 if let FilterValue::Int(val) = filter.value {
                     match filter.op {
-                        FilterOp::Gt => min_val = min_val.max(val + 1),
+                        FilterOp::Gt => min_val = min_val.max(val.saturating_add(1)),
                         FilterOp::GtEq => min_val = min_val.max(val),
-                        FilterOp::Lt => max_val = max_val.min(val - 1),
+                        FilterOp::Lt => max_val = max_val.min(val.saturating_sub(1)),
                         FilterOp::LtEq => max_val = max_val.min(val),
                         FilterOp::Eq => {
                             min_val = val;
@@ -131,8 +146,16 @@ pub fn prune_chunks(
         if min_val != i64::MIN || max_val != i64::MAX {
             let chunk_rows = config.partitioning.chunk_rows;
 
-            let min_u = if min_val == i64::MIN { 0 } else { i64_to_ordered_u64(min_val) };
-            let max_u = if max_val == i64::MAX { u64::MAX } else { i64_to_ordered_u64(max_val) };
+            let min_u = if min_val == i64::MIN {
+                0
+            } else {
+                i64_to_ordered_u64(min_val)
+            };
+            let max_u = if max_val == i64::MAX {
+                u64::MAX
+            } else {
+                i64_to_ordered_u64(max_val)
+            };
 
             candidates.retain(|chunk| {
                 let (start, end) =
@@ -149,24 +172,26 @@ pub fn prune_chunks(
     let range_predicates = extractor.extract_range_predicates(filters);
     for (col_name, min_val, max_val) in range_predicates.iter() {
         // Find the dimension index by column name
-        let Some((dim_idx, dim)) = config.partitioning.range_dimensions.iter()
+        let Some((dim_idx, dim)) = config
+            .partitioning
+            .range_dimensions
+            .iter()
             .enumerate()
-            .find(|(_, d)| &d.column == col_name) else {
+            .find(|(_, d)| &d.column == col_name)
+        else {
             continue;
         };
 
-        // Replace unbounded values with actual data bounds
-        let (effective_min, effective_max) = bound_range_with_stats(
-            *min_val,
-            *max_val,
-            stats_map.get(col_name),
-        );
-
-        // Statistics did not provide finite bounds: over-inclusion is the
-        // only safe choice. Otherwise compare at each coordinate's own level.
-        if effective_min == i64::MIN || effective_max == i64::MAX {
-            continue;
-        }
+        // Geometry is immutable for a pinned chunk. Insert-time statistics
+        // can be older than a pending update or newer than this snapshot.
+        // Keep open ends at the limits of the integer domain. Timestamp
+        // cells store seconds, whereas user filters use microseconds.
+        let (effective_min, effective_max) = match schema.field_with_name(col_name)?.data_type() {
+            arrow::datatypes::DataType::Timestamp(_, _) => {
+                (*min_val / 1_000_000, *max_val / 1_000_000)
+            }
+            _ => (*min_val, *max_val),
+        };
         let mut filtered = Vec::with_capacity(candidates.len());
         for chunk in candidates {
             if let Some(&bucket) = chunk.coord.range_buckets.get(dim_idx) {
@@ -209,8 +234,7 @@ pub fn prune_chunks(
                     hash_registries[*dim_idx].lookup_bucket_numeric_at_level(*n, level)?
                 }
                 FilterValue::UInt(n) => {
-                    hash_registries[*dim_idx]
-                        .lookup_bucket_numeric_at_level(*n as i64, level)?
+                    hash_registries[*dim_idx].lookup_bucket_numeric_at_level(*n as i64, level)?
                 }
                 FilterValue::Bool(value) => {
                     hash_registries[*dim_idx].lookup_bucket_bool_at_level(*value, level)?
@@ -229,64 +253,21 @@ pub fn prune_chunks(
 
     // 5. Column projection pruning
     let required_groups: HashSet<u16> = if let Some(proj) = projection {
-        let required_columns: Vec<String> = proj.iter()
+        let required_columns: Vec<String> = proj
+            .iter()
             .map(|&i| schema.field(i).name().clone())
             .collect();
-        column_mapper.required_groups(&required_columns)
-            .into_iter()
-            .collect()
+        let mut groups = column_mapper.required_groups(&required_columns);
+        if groups.is_empty() && required_columns.iter().any(|name| name == "__row_id") {
+            groups.push(0);
+        }
+        groups.into_iter().collect()
     } else {
         (0..column_mapper.num_groups()).collect()
     };
 
     candidates.retain(|chunk| required_groups.contains(&chunk.coord.col_group));
 
-    // 6. Version resolution
-    let mut latest_by_coord: HashMap<crate::storage::ChunkCoordinate, ChunkInfo> = HashMap::new();
-
-    for chunk in candidates {
-        let key = chunk.coord.clone();
-
-        latest_by_coord
-            .entry(key)
-            .and_modify(|existing| {
-                if chunk.version > existing.version {
-                    *existing = chunk.clone();
-                }
-            })
-            .or_insert(chunk);
-    }
-
-    Ok(latest_by_coord.into_values().collect())
-}
-
-/// Replace i64::MIN/MAX with actual data bounds from statistics
-fn bound_range_with_stats(
-    min_val: i64,
-    max_val: i64,
-    stats: Option<&&RangeDimensionStats>,
-) -> (i64, i64) {
-    let Some(stats) = stats else {
-        // No stats available, keep original bounds
-        return (min_val, max_val);
-    };
-
-    if !stats.is_initialized() {
-        // No data inserted yet
-        return (min_val, max_val);
-    }
-
-    let effective_min = if min_val == i64::MIN {
-        stats.min_value
-    } else {
-        min_val
-    };
-
-    let effective_max = if max_val == i64::MAX {
-        stats.max_value
-    } else {
-        max_val
-    };
-
-    (effective_min, effective_max)
+    // A snapshot already contains exactly one version per coordinate.
+    Ok(candidates)
 }

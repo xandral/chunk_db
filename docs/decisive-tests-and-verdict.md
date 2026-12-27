@@ -4,6 +4,16 @@ Data: 2026-08-16. Questa nota descrive i test eseguiti dopo l'introduzione
 della griglia adattiva multidimensionale e separa i risultati osservati dalle
 ipotesi ancora da verificare.
 
+> Revisione interpretativa, 2026-09-05: il [documento di design](design.md)
+> è il riferimento per il seguito del progetto. La verifica del writer e dei
+> CSV indica che Bloom filter sovradimensionati possono spiegare circa il
+> 98,4% dello spazio del caso da 5.600 file; il baseline non li scrive. È un
+> calcolo da confermare con una nuova prova, non un benchmark corretto già
+> eseguito. Restano validi i conteggi dei file, ma l'amplificazione di spazio
+> non va attribuita interamente alla geometria. Il runner confronta conteggi,
+> non tutti i valori; il cutoff delle patch non garantisce MVCC completo.
+> Le tabelle e le conclusioni sotto sono conservate come resoconto storico.
+
 ## Risposta breve
 
 L'idea non è un buco nell'acqua. Il routing diretto per coordinate produce un

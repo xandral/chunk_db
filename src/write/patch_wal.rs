@@ -1,29 +1,15 @@
-//! Write-ahead log backing the PatchLog.
+//! Write-ahead log for row patches. One checksummed frame is the commit unit
+//! for every cell touched by a call. A short final frame may be discarded.
+//! A complete frame with a bad checksum or invalid payload fails recovery
+//! before checkpointing, preserving the original file for diagnosis.
 //!
-//! Every PatchLog mutation (record / clear / clear-up-to / drain) is appended
-//! here and fsynced before it is applied in memory, so un-compacted updates
-//! and deletes survive a crash. On open the log is replayed into the
-//! in-memory map and immediately rewritten from the live state (checkpoint),
-//! which drops superseded records and bounds file growth across restarts.
-//!
-//! Record format (all little-endian):
-//!
-//! ```text
-//! record  = [u32 payload_len][u64 xxh3(payload)][payload]
-//! payload = [u8 kind][u32 key_len][key bytes][u64 tx_id][body]
-//! kind    = 0 Delete    body = bincode Vec<u64>
-//!           1 Update    body = Arrow IPC stream (one batch)
-//!           2 Insert    body = Arrow IPC stream (one batch)
-//!           3 Clear     body = empty, tx_id unused (0)
-//!           4 ClearUpTo body = empty, tx_id = max_tx
-//! ```
-//!
-//! Replay stops at the first truncated or checksum-invalid record: a crash
-//! can only corrupt the tail, and a partial final record simply never
-//! happened (its fsync did not complete, so its caller never got an Ok).
+//! V2 frame (little endian) = magic, xxh3(payload), length, !length, payload.
+//! The redundant length protects against treating a damaged length as EOF.
+//! Legacy frames (length, checksum, payload) are still readable.
+//! A batch payload contains a sequence of length-prefixed legacy patches.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use arrow::record_batch::RecordBatch;
@@ -32,13 +18,14 @@ use xxhash_rust::xxh3::xxh3_64;
 use super::patch_log::{PatchEntry, PatchOp};
 use crate::{ChunkDbError, Result};
 
+const MAGIC: [u8; 4] = *b"CPW2";
 const KIND_DELETE: u8 = 0;
 const KIND_UPDATE: u8 = 1;
 const KIND_INSERT: u8 = 2;
 const KIND_CLEAR: u8 = 3;
 const KIND_CLEAR_UP_TO: u8 = 4;
+const KIND_BATCH: u8 = 5;
 
-/// A replayed WAL record, in append order.
 pub(crate) enum WalRecord {
     Patch { key: Vec<u8>, entry: PatchEntry },
     Clear { key: Vec<u8> },
@@ -48,113 +35,237 @@ pub(crate) enum WalRecord {
 pub(crate) struct PatchWal {
     file: File,
     path: PathBuf,
+    failed: bool,
+    // Checkpointing replaces the data file. Keep the lock on a stable sibling
+    // until the last owner of this WAL (including cloned PatchLogs) goes away.
+    _lock: File,
 }
 
 impl PatchWal {
-    /// Open (creating parent directories if needed) and replay the log.
-    pub fn open(path: &Path) -> Result<(Self, Vec<WalRecord>)> {
-        if let Some(parent) = path.parent() {
+    pub fn open(path: &Path, create: bool) -> Result<(Self, Vec<WalRecord>)> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if create {
             std::fs::create_dir_all(parent)?;
+        } else if !path.try_exists()? {
+            return Err(ChunkDbError::Serialization(format!(
+                "missing WAL for an existing database at {}. Restore the complete database backup",
+                path.display()
+            )));
         }
-
-        let mut records = vec![];
-        if path.exists() {
-            let mut bytes = vec![];
-            File::open(path)?.read_to_end(&mut bytes)?;
-            records = replay(&bytes);
-        }
-
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok((Self { file, path: path.to_path_buf() }, records))
+        // Resolve relative paths once, before taking the lock or replaying.
+        let name = path.file_name().ok_or_else(|| ChunkDbError::Config("invalid WAL path".into()))?;
+        let path = parent.canonicalize()?.join(name);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("WAL already in use at {}", path.display()),
+            ),
+            std::fs::TryLockError::Error(error) => error,
+        })?;
+        let file = OpenOptions::new().create(create).append(true).open(&path)?;
+        let records = replay(&std::fs::read(&path)?)?;
+        Ok((
+            Self {
+                file,
+                path,
+                failed: false,
+                _lock: lock,
+            },
+            records,
+        ))
     }
 
-    pub fn append_patch(&mut self, key: &[u8], tx_id: u64, op: &PatchOp) -> Result<()> {
-        let (kind, body) = match op {
-            PatchOp::Delete(ids) => (
-                KIND_DELETE,
-                bincode::serialize(ids)
-                    .map_err(|e| ChunkDbError::Serialization(e.to_string()))?,
-            ),
-            PatchOp::Update(batch) => (KIND_UPDATE, batch_to_bytes(batch)?),
-            PatchOp::Insert(batch) => (KIND_INSERT, batch_to_bytes(batch)?),
-        };
-        self.append(kind, key, tx_id, &body)
+    pub fn append_batch(&mut self, tx_id: u64, ops: &[(Vec<u8>, PatchOp)]) -> Result<()> {
+        let payload = encode_batch(tx_id, ops.iter().map(|(key, op)| (key.as_slice(), op)))?;
+        self.append(&payload)
     }
 
     pub fn append_clear(&mut self, key: &[u8]) -> Result<()> {
-        self.append(KIND_CLEAR, key, 0, &[])
+        self.append(&encode(KIND_CLEAR, key, 0, &[])?)
     }
 
     pub fn append_clear_up_to(&mut self, key: &[u8], max_tx: u64) -> Result<()> {
-        self.append(KIND_CLEAR_UP_TO, key, max_tx, &[])
+        self.append(&encode(KIND_CLEAR_UP_TO, key, max_tx, &[])?)
     }
 
-    fn append(&mut self, kind: u8, key: &[u8], tx_id: u64, body: &[u8]) -> Result<()> {
-        let mut payload = Vec::with_capacity(1 + 4 + key.len() + 8 + body.len());
-        payload.push(kind);
-        payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        payload.extend_from_slice(key);
-        payload.extend_from_slice(&tx_id.to_le_bytes());
-        payload.extend_from_slice(body);
-
-        self.file.write_all(&(payload.len() as u32).to_le_bytes())?;
-        self.file.write_all(&xxh3_64(&payload).to_le_bytes())?;
-        self.file.write_all(&payload)?;
-        self.file.sync_all()?; // the durability point: ack only after fsync
+    fn check_writable(&self) -> Result<()> {
+        if self.failed {
+            return Err(ChunkDbError::Serialization(
+                "WAL write failed and could not be rolled back, reopen the database".into(),
+            ));
+        }
         Ok(())
     }
 
-    /// Checkpoint: atomically replace the log with the live entries only
-    /// (temp file + fsync + rename). Called at open after replay, and when
-    /// the in-memory log becomes empty.
+    fn append(&mut self, payload: &[u8]) -> Result<()> {
+        self.check_writable()?;
+        let offset = self.file.metadata()?.len();
+        let write = write_frame(&mut self.file, payload)
+            .and_then(|_| self.file.sync_all().map_err(Into::into));
+        if write.is_err() {
+            // Never append a newer transaction behind a torn record.
+            self.failed = self
+                .file
+                .set_len(offset)
+                .and_then(|_| self.file.sync_all())
+                .is_err();
+        }
+        write
+    }
+
+    /// The replacement is synced once, then atomically installed. Keep the
+    /// new descriptor even if syncing the directory fails after the rename.
     pub fn rewrite<'a>(
         &mut self,
         live: impl Iterator<Item = (&'a [u8], &'a PatchEntry)>,
     ) -> Result<()> {
-        let tmp_path = self.path.with_extension("wal.tmp");
-        {
-            let tmp = OpenOptions::new()
-                .create(true).write(true).truncate(true)
-                .open(&tmp_path)?;
-            let mut fresh = PatchWal { file: tmp, path: tmp_path.clone() };
-            for (key, entry) in live {
-                fresh.append_patch(key, entry.tx_id, &entry.op)?;
-            }
-            fresh.file.sync_all()?;
+        self.check_writable()?;
+        let tmp_path = self.path.with_added_extension("tmp");
+        let mut tmp = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        let mut entries: Vec<_> = live.collect();
+        entries.sort_by_key(|(_, entry)| entry.tx_id);
+        for group in entries.chunk_by(|a, b| a.1.tx_id == b.1.tx_id) {
+            let payload = encode_batch(group[0].1.tx_id, group.iter().map(|(k, e)| (*k, &e.op)))?;
+            write_frame(&mut tmp, &payload)?;
         }
+        tmp.sync_all()?;
+        let active = OpenOptions::new().append(true).open(&tmp_path)?;
         std::fs::rename(&tmp_path, &self.path)?;
-        if let Some(parent) = self.path.parent() {
-            // Make the rename itself durable.
-            File::open(parent)?.sync_all()?;
-        }
-        self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        self.file = active;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()?;
         Ok(())
     }
 }
 
-/// Parse records until the end of the buffer or the first invalid record
-/// (a crash-truncated tail).
-fn replay(bytes: &[u8]) -> Vec<WalRecord> {
-    let mut records = vec![];
-    let mut pos = 0usize;
+fn length(n: usize) -> Result<u32> {
+    u32::try_from(n).map_err(|_| ChunkDbError::Serialization("WAL record exceeds 4 GiB".into()))
+}
 
-    loop {
-        let Some(header) = bytes.get(pos..pos + 12) else { break };
-        let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
-        let checksum = u64::from_le_bytes(header[4..12].try_into().unwrap());
-        let Some(payload) = bytes.get(pos + 12..pos + 12 + len) else { break };
-        if xxh3_64(payload) != checksum {
-            break;
-        }
-        pos += 12 + len;
+fn write_frame(file: &mut File, payload: &[u8]) -> Result<()> {
+    let len = length(payload.len())?;
+    let mut header = [0; 20];
+    header[..4].copy_from_slice(&MAGIC);
+    header[4..12].copy_from_slice(&xxh3_64(payload).to_le_bytes());
+    header[12..16].copy_from_slice(&len.to_le_bytes());
+    header[16..].copy_from_slice(&(!len).to_le_bytes());
+    file.write_all(&header)?;
+    #[cfg(test)]
+    super::crash_tests::stop_at("wal_header");
+    file.write_all(payload)?;
+    Ok(())
+}
 
-        match parse_payload(payload) {
-            Some(record) => records.push(record),
-            None => break,
-        }
+fn encode(kind: u8, key: &[u8], tx_id: u64, body: &[u8]) -> Result<Vec<u8>> {
+    let mut payload = Vec::with_capacity(13 + key.len() + body.len());
+    payload.push(kind);
+    payload.extend_from_slice(&length(key.len())?.to_le_bytes());
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(&tx_id.to_le_bytes());
+    payload.extend_from_slice(body);
+    Ok(payload)
+}
+
+fn encode_batch<'a>(
+    tx_id: u64,
+    ops: impl Iterator<Item = (&'a [u8], &'a PatchOp)>,
+) -> Result<Vec<u8>> {
+    let mut payload = vec![KIND_BATCH];
+    for (key, op) in ops {
+        let (kind, body) = match op {
+            PatchOp::Delete(ids) => (
+                KIND_DELETE,
+                bincode::serialize(ids).map_err(|e| ChunkDbError::Serialization(e.to_string()))?,
+            ),
+            PatchOp::Update(batch) => (KIND_UPDATE, batch_to_bytes(batch)?),
+            PatchOp::Insert(batch) => (KIND_INSERT, batch_to_bytes(batch)?),
+        };
+        let patch = encode(kind, key, tx_id, &body)?;
+        payload.extend_from_slice(&length(patch.len())?.to_le_bytes());
+        payload.extend_from_slice(&patch);
     }
+    Ok(payload)
+}
 
-    records
+fn replay(bytes: &[u8]) -> Result<Vec<WalRecord>> {
+    let mut records = vec![];
+    let mut pos = 0;
+    while let Some(header) = bytes[pos..].get(..12) {
+        let invalid = || ChunkDbError::Serialization(format!("corrupt WAL frame at byte {pos}"));
+        let checksum = u64::from_le_bytes(header[4..12].try_into().unwrap());
+        let (start, len) = if header[..4] == MAGIC {
+            let Some(lengths) = bytes[pos..].get(12..20) else {
+                break;
+            };
+            let len = u32::from_le_bytes(lengths[..4].try_into().unwrap());
+            if !len != u32::from_le_bytes(lengths[4..].try_into().unwrap()) {
+                return Err(invalid());
+            }
+            (pos + 20, len as usize)
+        } else {
+            // A damaged V2 magic must not be interpreted as a huge legacy length.
+            if bytes
+                .get(pos + 12)
+                .is_some_and(|&kind| kind > KIND_CLEAR_UP_TO)
+                || bytes[pos..]
+                    .get(12..20)
+                    .is_some_and(|v| v[..4].iter().zip(&v[4..]).all(|(a, b)| *a == !*b))
+            {
+                return Err(invalid());
+            }
+            (
+                pos + 12,
+                u32::from_le_bytes(header[..4].try_into().unwrap()) as usize,
+            )
+        };
+        let Some(payload) = bytes[start..].get(..len) else {
+            break;
+        };
+        if xxh3_64(payload) != checksum {
+            return Err(invalid());
+        }
+        if let Some(mut body) = payload.strip_prefix(&[KIND_BATCH]) {
+            if body.is_empty() {
+                return Err(invalid());
+            }
+            let mut tx_id = None;
+            while !body.is_empty() {
+                let len = u32::from_le_bytes(body.get(..4).ok_or_else(invalid)?.try_into().unwrap())
+                    as usize;
+                let patch =
+                    parse_payload(body.get(4..4 + len).ok_or_else(invalid)?).ok_or_else(invalid)?;
+                let WalRecord::Patch { entry, .. } = &patch else {
+                    return Err(invalid());
+                };
+                if tx_id
+                    .replace(entry.tx_id)
+                    .is_some_and(|tx| tx != entry.tx_id)
+                {
+                    return Err(invalid());
+                }
+                records.push(patch);
+                body = &body[4 + len..];
+            }
+        } else {
+            records.push(parse_payload(payload).ok_or_else(invalid)?);
+        }
+        pos = start + len;
+    }
+    Ok(records)
 }
 
 fn parse_payload(payload: &[u8]) -> Option<WalRecord> {
@@ -168,18 +279,27 @@ fn parse_payload(payload: &[u8]) -> Option<WalRecord> {
     let record = match kind {
         KIND_DELETE => WalRecord::Patch {
             key,
-            entry: PatchEntry { tx_id, op: PatchOp::Delete(bincode::deserialize(body).ok()?) },
+            entry: PatchEntry {
+                tx_id,
+                op: PatchOp::Delete(bincode::deserialize(body).ok()?),
+            },
         },
         KIND_UPDATE => WalRecord::Patch {
             key,
-            entry: PatchEntry { tx_id, op: PatchOp::Update(batch_from_bytes(body).ok()?) },
+            entry: PatchEntry {
+                tx_id,
+                op: PatchOp::Update(batch_from_bytes(body).ok()?),
+            },
         },
         KIND_INSERT => WalRecord::Patch {
             key,
-            entry: PatchEntry { tx_id, op: PatchOp::Insert(batch_from_bytes(body).ok()?) },
+            entry: PatchEntry {
+                tx_id,
+                op: PatchOp::Insert(batch_from_bytes(body).ok()?),
+            },
         },
-        KIND_CLEAR => WalRecord::Clear { key },
-        KIND_CLEAR_UP_TO => WalRecord::ClearUpTo { key, max_tx: tx_id },
+        KIND_CLEAR if body.is_empty() => WalRecord::Clear { key },
+        KIND_CLEAR_UP_TO if body.is_empty() => WalRecord::ClearUpTo { key, max_tx: tx_id },
         _ => return None,
     };
     Some(record)
@@ -195,10 +315,97 @@ fn batch_to_bytes(batch: &RecordBatch) -> Result<Vec<u8>> {
 }
 
 fn batch_from_bytes(bytes: &[u8]) -> Result<RecordBatch> {
-    let mut reader =
-        arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
+    let mut reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
     reader
         .next()
         .ok_or_else(|| ChunkDbError::Serialization("empty IPC stream in WAL record".into()))?
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn every_short_prefix_of_a_multi_cell_frame_recovers_only_the_previous_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patches.wal");
+        let (mut wal, _) = PatchWal::open(&path, true).unwrap();
+        wal.append_batch(1, &[(b"base".to_vec(), PatchOp::Delete(vec![1]))])
+            .unwrap();
+        let start = fs::metadata(&path).unwrap().len() as usize;
+        let ops: Vec<_> = (0..64)
+            .map(|i| (vec![i], PatchOp::Delete(vec![i as u64])))
+            .collect();
+        wal.append_batch(2, &ops).unwrap();
+        drop(wal);
+        let bytes = fs::read(&path).unwrap();
+        for end in start..bytes.len() {
+            assert_eq!(replay(&bytes[..end]).unwrap().len(), 1, "cut at {end}");
+        }
+        let records = replay(&bytes).unwrap();
+        assert_eq!(records.len(), 65);
+        for (i, record) in records.iter().skip(1).enumerate() {
+            let WalRecord::Patch { key, entry } = record else {
+                panic!("unexpected clear")
+            };
+            assert_eq!(key, &[i as u8]);
+            assert_eq!(entry.tx_id, 2);
+        }
+    }
+
+    #[test]
+    fn complete_damage_including_length_and_magic_is_rejected_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patches.wal");
+        let (mut wal, _) = PatchWal::open(&path, true).unwrap();
+        for i in 1..=3 {
+            wal.append_batch(i, &[(b"key".to_vec(), PatchOp::Delete(vec![i]))])
+                .unwrap();
+        }
+        drop(wal);
+        let bytes = fs::read(&path).unwrap();
+        let size = bytes.len() / 3;
+        for offset in size..size * 2 {
+            let mut corrupted = bytes.clone();
+            corrupted[offset] ^= 0x80;
+            assert!(replay(&corrupted).is_err(), "offset {offset}");
+            if offset == size + 4 {
+                fs::write(&path, &corrupted).unwrap();
+                assert!(crate::write::PatchLog::with_wal(&path).is_err());
+                assert_eq!(fs::read(&path).unwrap(), corrupted);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_frames_are_recovered_and_checkpointed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patches.wal");
+        let mut bytes = vec![];
+        for tx in 1..=3u64 {
+            let payload = encode(
+                KIND_DELETE,
+                b"key",
+                tx,
+                &bincode::serialize(&vec![tx]).unwrap(),
+            )
+            .unwrap();
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&xxh3_64(&payload).to_le_bytes());
+            bytes.extend(payload);
+        }
+        fs::write(&path, &bytes).unwrap();
+        let log = crate::write::PatchLog::with_wal(&path).unwrap();
+        assert_eq!(log.total_entries(), 3);
+        assert!(fs::read(&path).unwrap().starts_with(&MAGIC));
+        drop(log);
+        assert_eq!(
+            crate::write::PatchLog::with_wal(&path)
+                .unwrap()
+                .total_entries(),
+            3
+        );
+    }
 }

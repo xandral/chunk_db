@@ -28,6 +28,13 @@ pub enum ChunkDbError {
 
     #[error("Invalid query: {0}")]
     InvalidQuery(String),
+
+    #[error("buffered transaction {tx_id} committed, automatic flush failed: {source}")]
+    BufferedCommit {
+        tx_id: u64,
+        #[source]
+        source: Box<ChunkDbError>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, ChunkDbError>;
