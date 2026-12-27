@@ -1,10 +1,10 @@
 use crate::config::TableConfig;
 use crate::Result;
-use arrow::array::RecordBatch;
+use arrow::array::{ArrayRef, ArrowPrimitiveType, AsArray, RecordBatch};
 use arrow::compute::{lexsort_to_indices, take, SortColumn};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::*;
 use parquet::arrow::ArrowWriter;
-use parquet::basic::Compression;
+use parquet::basic::{Compression, Encoding};
 use parquet::file::properties::WriterProperties;
 use parquet::format::SortingColumn as ParquetSortingColumn;
 use parquet::schema::types::ColumnPath;
@@ -14,8 +14,8 @@ use std::path::Path;
 
 const DEFAULT_MAX_ROW_GROUP_ROWS: usize = 8_192;
 
-/// Sort a physical column-group batch and write it with bounded row groups and
-/// Bloom filters for equality-pruned keys.
+/// Sort a physical column-group batch and write it with bounded row groups,
+/// an encoding chosen per column and Bloom filters for the hash dimensions.
 ///
 /// Range dimensions lead the sort order, followed by hash dimensions and
 /// `__row_id`. Only columns present in this physical group participate.
@@ -47,12 +47,10 @@ pub fn write_table_parquet<P: AsRef<Path>>(
         properties = properties.set_sorting_columns(Some(sorting_columns));
     }
 
-    let mut bloom_columns = HashSet::new();
-    bloom_columns.insert("__row_id");
+    // Row IDs have no Bloom filter: coordinates and statistics already locate
+    // them, and one filter per group outweighed the encoded IDs.
     for dimension in &config.partitioning.hash_dimensions {
-        bloom_columns.insert(dimension.column.as_str());
-    }
-    for name in bloom_columns {
+        let name = dimension.column.as_str();
         if schema.index_of(name).is_ok() {
             // The number of distinct keys cannot exceed the physical row
             // group. A fixed default budget dominated small adaptive leaves.
@@ -63,10 +61,93 @@ pub fn write_table_parquet<P: AsRef<Path>>(
         }
     }
 
+    // One row group from the middle stands for the whole file.
+    let sample = sorted.num_rows().min(configured_limit);
+    let start = (sorted.num_rows() - sample) / 2;
+    for (field, column) in schema.fields().iter().zip(sorted.columns()) {
+        if let Some(encoding) = fixed_encoding(&column.slice(start, sample)) {
+            let path = ColumnPath::from(field.name().as_str());
+            properties = properties
+                .set_column_dictionary_enabled(path.clone(), false)
+                .set_column_encoding(path, encoding);
+        }
+    }
+
     write_parquet(path, &sorted, Some(properties.build()))?;
     #[cfg(test)]
     crate::write::crash_tests::stop_at("first_file");
     Ok(())
+}
+
+/// The encoding for a numeric column when a dictionary would be larger.
+///
+/// IDs and timestamps grow almost regularly in a sorted file, so their
+/// differences take a few bits. Readings repeat a limited set of values in no
+/// order, and there a dictionary wins. Either choice inflates the other case,
+/// hence the estimate. It ignores compression and only affects the size.
+fn fixed_encoding(sample: &ArrayRef) -> Option<Encoding> {
+    fn values<T: ArrowPrimitiveType>(
+        array: &ArrayRef,
+        bits: impl Fn(T::Native) -> i64,
+    ) -> Vec<i64> {
+        array.as_primitive::<T>().iter().flatten().map(bits).collect()
+    }
+    // Parquet stores integers of up to 32 bits in four bytes.
+    let (width, integer, values) = match sample.data_type() {
+        DataType::Int8 => (32, true, values::<Int8Type>(sample, i64::from)),
+        DataType::Int16 => (32, true, values::<Int16Type>(sample, i64::from)),
+        DataType::Int32 => (32, true, values::<Int32Type>(sample, i64::from)),
+        DataType::Date32 => (32, true, values::<Date32Type>(sample, i64::from)),
+        DataType::UInt8 => (32, true, values::<UInt8Type>(sample, i64::from)),
+        DataType::UInt16 => (32, true, values::<UInt16Type>(sample, i64::from)),
+        DataType::UInt32 => (32, true, values::<UInt32Type>(sample, i64::from)),
+        DataType::Int64 => (64, true, values::<Int64Type>(sample, |v| v)),
+        DataType::UInt64 => (64, true, values::<UInt64Type>(sample, |v| v as i64)),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => (
+            64,
+            true,
+            values::<TimestampMicrosecondType>(sample, |v| v),
+        ),
+        DataType::Float32 => (
+            32,
+            false,
+            values::<Float32Type>(sample, |v| i64::from(v.to_bits())),
+        ),
+        DataType::Float64 => (
+            64,
+            false,
+            values::<Float64Type>(sample, |v| v.to_bits() as i64),
+        ),
+        _ => return None,
+    };
+    if values.is_empty() {
+        return None;
+    }
+    let bit_width = |v: u64| u64::from(u64::BITS - v.leading_zeros());
+    let count = values.len() as u64;
+
+    let mut distinct = values.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let distinct = distinct.len() as u64;
+    let dictionary = distinct * width + count * bit_width(distinct - 1);
+    if !integer {
+        return (count * width <= dictionary).then_some(Encoding::PLAIN);
+    }
+
+    // Layout of DELTA_BINARY_PACKED: blocks with a minimum difference, split
+    // into miniblocks packed at the width of their largest remainder.
+    let deltas: Vec<i64> = values.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+    let mut delta = 0;
+    for block in deltas.chunks(4 * width as usize) {
+        let min = *block.iter().min().unwrap();
+        delta += width + 32;
+        for mini in block.chunks(width as usize) {
+            let widest = mini.iter().map(|d| d.wrapping_sub(min) as u64).max();
+            delta += width * bit_width(widest.unwrap_or(0));
+        }
+    }
+    (delta <= dictionary).then_some(Encoding::DELTA_BINARY_PACKED)
 }
 
 fn physical_sort_indices(batch: &RecordBatch, config: &TableConfig) -> Vec<usize> {
@@ -178,4 +259,136 @@ fn sync_parquet(file: &File, path: &Path) -> Result<()> {
         .unwrap_or(Path::new("."));
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::*;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use std::sync::Arc;
+
+    /// Pseudo-random but fixed, so a failure can be repeated.
+    fn noise(n: i64) -> impl Iterator<Item = i64> {
+        (0..n).scan(7i64, |state, _| {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            Some(*state >> 20)
+        })
+    }
+
+    #[test]
+    fn encodings_follow_the_values_and_keep_them_exactly() {
+        const N: i64 = 20_000;
+        let mut nullable: Vec<Option<i64>> = noise(N).map(Some).collect();
+        nullable[3] = None;
+        // Differences that overflow, without repeating a value.
+        let extremes = noise(N).map(|v| match v & 3 {
+            0 => i64::MIN + (v & i64::from(u32::MAX)),
+            1 => i64::MAX - (v & i64::from(u32::MAX)),
+            _ => v,
+        });
+        let columns: Vec<(&str, ArrayRef, bool)> = vec![
+            // (name, values, a dictionary is expected)
+            ("id", Arc::new(Int64Array::from_iter_values(0..N)), false),
+            (
+                "time",
+                Arc::new(TimestampMicrosecondArray::from_iter_values(
+                    noise(N).enumerate().map(|(i, v)| i as i64 * 1000 + (v & 31)),
+                )),
+                false,
+            ),
+            (
+                "row",
+                Arc::new(UInt64Array::from_iter_values(
+                    (0..N as u64).map(|v| u64::MAX - 2 * N as u64 + v),
+                )),
+                false,
+            ),
+            (
+                "small",
+                Arc::new(Int32Array::from_iter_values((0..N).map(|v| v as i32 - 9))),
+                false,
+            ),
+            (
+                "reading",
+                Arc::new(Int64Array::from_iter_values(
+                    noise(N).map(|v| (v & 1023) * 1_000_003),
+                )),
+                true,
+            ),
+            (
+                "code",
+                Arc::new(UInt8Array::from_iter_values(noise(N).map(|v| (v & 3) as u8))),
+                true,
+            ),
+            (
+                "level",
+                Arc::new(Float64Array::from_iter_values(
+                    noise(N).map(|v| (v & 127) as f64 / 10.0),
+                )),
+                true,
+            ),
+            (
+                "signal",
+                Arc::new(Float64Array::from_iter_values(noise(N).map(|v| v as f64 / 7.0))),
+                false,
+            ),
+            ("random", Arc::new(Int64Array::from(nullable)), false),
+            ("extremes", Arc::new(Int64Array::from_iter_values(extremes)), false),
+        ];
+        let batch =
+            RecordBatch::try_from_iter(columns.iter().map(|(n, a, _)| (*n, a.clone()))).unwrap();
+        let mut table = crate::TableBuilder::new("t", "unused").chunk_rows(u64::MAX);
+        table = table.add_column("id", "Int64", false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        write_table_parquet(&path, &batch, &table.build()).unwrap();
+
+        let reader = SerializedFileReader::new(File::open(&path).unwrap()).unwrap();
+        for group in reader.metadata().row_groups() {
+            for ((name, _, dictionary), column) in columns.iter().zip(group.columns()) {
+                assert_eq!(
+                    column.dictionary_page_offset().is_some(),
+                    *dictionary,
+                    "{name}: {:?}",
+                    column.encodings()
+                );
+            }
+        }
+        let stored: Vec<_> = parquet::arrow::arrow_reader::ParquetRecordBatchReader::try_new(
+            File::open(&path).unwrap(),
+            N as usize,
+        )
+        .unwrap()
+        .map(|batch| batch.unwrap())
+        .collect();
+        assert_eq!(stored, [batch]);
+    }
+
+    #[test]
+    fn empty_and_constant_columns_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::TableBuilder::new("t", "unused")
+            .add_column("id", "Int64", true)
+            .build();
+        for values in [vec![], vec![None; 9], vec![Some(4)], vec![Some(4); 3000]] {
+            let column: ArrayRef = Arc::new(Int64Array::from(values));
+            let batch =
+                RecordBatch::try_from_iter_with_nullable([("id", column, true)]).unwrap();
+            let path = dir.path().join("t.parquet");
+            write_table_parquet(&path, &batch, &config).unwrap();
+            let stored: Vec<_> = parquet::arrow::arrow_reader::ParquetRecordBatchReader::try_new(
+                File::open(&path).unwrap(),
+                4096,
+            )
+            .unwrap()
+            .map(|batch| batch.unwrap())
+            .collect();
+            let rows: usize = stored.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, batch.num_rows());
+            assert!(stored.is_empty() || stored == [batch]);
+        }
+    }
 }
