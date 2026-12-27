@@ -45,6 +45,8 @@ fn batch(values: &[(i64, i64)]) -> RecordBatch {
 const BASE: &[(i64, i64)] = &[(0, 0), (1, 10), (2, 0), (3, 30)];
 const TRANSFER: &[(i64, i64)] = &[(0, 1), (2, -1)];
 const EXTRA: &[(i64, i64)] = &[(4, 40), (6, 60)];
+/// One call that touches a materialized row and a buffered one.
+const AMEND: &[(i64, i64)] = &[(0, 5), (4, 41)];
 
 fn worker(op: &str, phase: &str) -> ! {
     std::fs::create_dir("fresh").unwrap();
@@ -67,8 +69,13 @@ fn worker(op: &str, phase: &str) -> ! {
             db.update_rows(TABLE, &batch(TRANSFER)).unwrap();
             db.delete_rows(TABLE, &[key(1), key(3)]).unwrap();
         }
-        "flush" => {
+        "flush" | "amend" | "retract" => {
             db.insert_buffered(TABLE, &batch(EXTRA)).unwrap();
+        }
+        "flush_amended" => {
+            db.insert_buffered(TABLE, &batch(EXTRA)).unwrap();
+            db.update_rows(TABLE, &batch(AMEND)).unwrap();
+            db.delete_rows(TABLE, &[key(1), key(6)]).unwrap();
         }
         _ => {}
     }
@@ -77,13 +84,19 @@ fn worker(op: &str, phase: &str) -> ! {
         "update" => {
             db.update_rows(TABLE, &batch(TRANSFER)).unwrap();
         }
+        "amend" => {
+            db.update_rows(TABLE, &batch(AMEND)).unwrap();
+        }
         "delete" => {
             db.delete_rows(TABLE, &[key(1), key(3)]).unwrap();
+        }
+        "retract" => {
+            db.delete_rows(TABLE, &[key(1), key(6)]).unwrap();
         }
         "compact" => {
             db.compact(TABLE).unwrap();
         }
-        "flush" => {
+        "flush" | "flush_amended" => {
             db.flush_hot_buffer(TABLE).unwrap();
         }
         "insert" => {
@@ -139,8 +152,11 @@ fn interrupted_writes_publish_whole_batches() {
     for (op, phases) in [
         ("update", wal),
         ("delete", wal),
+        ("amend", wal),
+        ("retract", wal),
         ("compact", files),
         ("flush", files),
+        ("flush_amended", files),
         ("insert", files),
     ] {
         for &phase in phases {
@@ -168,6 +184,18 @@ fn interrupted_writes_publish_whole_batches() {
                 "delete" if committed => expected.retain(|r| r.0 % 2 == 0),
                 "compact" => expected = TRANSFER.to_vec(),
                 "flush" => expected.extend_from_slice(EXTRA),
+                "amend" | "retract" => {
+                    expected.extend_from_slice(EXTRA);
+                    if committed && op == "amend" {
+                        expected[0] = AMEND[0];
+                        expected[4] = AMEND[1];
+                    } else if committed {
+                        expected.retain(|r| r.0 != 1 && r.0 != 6);
+                    }
+                }
+                "flush_amended" => {
+                    expected = vec![AMEND[0], BASE[2], BASE[3], AMEND[1]];
+                }
                 "insert" if committed => expected.extend_from_slice(EXTRA),
                 _ => {}
             }
@@ -175,6 +203,12 @@ fn interrupted_writes_publish_whole_batches() {
             verify(&db, &expected);
             if matches!(op, "flush" | "compact") {
                 assert_eq!(db.patch_log().total_entries() == 0, committed, "{scenario}");
+            }
+            if op == "flush_amended" {
+                // Changes to materialized rows stay pending. The buffer, with
+                // its insert, correction and delete, is retired as a whole.
+                let hot = crate::api::database::hot_buffer_key(TABLE);
+                assert_eq!(db.patch_log().has_patches(&hot), !committed, "{scenario}");
             }
             db.compact(TABLE).unwrap();
             db.collect_garbage(TABLE, std::time::Duration::ZERO)

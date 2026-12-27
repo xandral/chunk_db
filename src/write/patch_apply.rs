@@ -2,7 +2,7 @@ use arrow::array::{Array, BooleanArray, UInt64Array};
 use arrow::compute;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::patch_log::{PatchEntry, PatchOp};
 
@@ -101,6 +101,53 @@ pub(crate) fn apply_tracked(
         patches = remaining;
     }
     Ok(batch)
+}
+
+/// Current rows of the hot buffer: its inserts with their later corrections
+/// and deletes applied. The writer never inserts an ID twice in one buffer, so
+/// joining every insert first is equivalent to replaying the entries in turn
+/// and copies the rows only once.
+pub(crate) fn merge_buffered(
+    schema: &SchemaRef,
+    entries: &[PatchEntry],
+) -> crate::Result<RecordBatch> {
+    let (inserts, changes): (Vec<_>, Vec<_>) = project_patches_to_schema(entries, schema)?
+        .into_iter()
+        .partition(|entry| matches!(entry.op, PatchOp::Insert(_)));
+    let rows = compute::concat_batches(
+        schema,
+        inserts.iter().filter_map(|entry| match &entry.op {
+            PatchOp::Insert(rows) => Some(rows),
+            _ => None,
+        }),
+    )?;
+    apply_patches(rows, &changes)
+}
+
+/// Live buffered rows among `ids`, as (entry, row) positions of their current
+/// version. A deleted ID is absent.
+pub(crate) fn find_buffered(
+    entries: &[PatchEntry],
+    ids: &HashSet<u64>,
+) -> crate::Result<HashMap<u64, (usize, usize)>> {
+    let mut found = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        match &entry.op {
+            PatchOp::Insert(rows) | PatchOp::Update(rows) => {
+                for (row, id) in row_ids(rows)?.iter().enumerate() {
+                    if ids.contains(id) {
+                        found.insert(*id, (index, row));
+                    }
+                }
+            }
+            PatchOp::Delete(deleted) => {
+                for id in deleted {
+                    found.remove(id);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn row_ids(batch: &RecordBatch) -> crate::Result<&[u64]> {

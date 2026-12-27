@@ -258,6 +258,144 @@ async fn repeated_changes_match_a_row_model_through_reopen_and_compaction() {
 }
 
 #[tokio::test]
+async fn buffered_rows_can_change_before_reaching_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut db = ChunkDb::open(path).unwrap();
+    db.create_table(table(path).build()).unwrap();
+    db.insert_buffered(T, &batch(&[(1, 1, Some(10)), (2, 2, None)]))
+        .unwrap();
+    db.insert_buffered(T, &batch(&[(3, 3, Some(30)), (4, 4, Some(40))]))
+        .unwrap();
+    let before = db.create_executor(T).unwrap();
+    db.update_rows(T, &batch(&[(1, 1, None), (4, 5, Some(41))]))
+        .unwrap();
+    db.update_rows(T, &batch(&[(4, 6, Some(42))])).unwrap();
+    db.delete_rows(T, &[key(2)]).unwrap();
+    let expected = [(1, 1, None), (3, 3, Some(30)), (4, 6, Some(42))];
+    verify(&db, &expected).await;
+
+    // Rejected calls name a row that is gone, absent or in another cell. None
+    // of their other rows may change.
+    for invalid in [(2, 2, Some(0)), (9, 9, Some(0)), (4, 20, Some(0))] {
+        assert!(db
+            .update_rows(T, &batch(&[(3, 3, Some(-1)), invalid]))
+            .is_err());
+    }
+    assert!(db.delete_rows(T, &[key(3), key(2)]).is_err());
+    verify(&db, &expected).await;
+    assert!(db.live_chunk_files(T).unwrap().is_empty());
+    assert_eq!(
+        snapshot(&before).await,
+        [(1, 1, Some(10)), (2, 2, None), (3, 3, Some(30)), (4, 4, Some(40))]
+    );
+
+    drop((before, db));
+    let db = ChunkDb::open(path).unwrap();
+    verify(&db, &expected).await;
+    db.flush_hot_buffer(T).unwrap();
+    assert_eq!(db.patch_log().total_entries(), 0);
+    verify(&db, &expected).await;
+
+    // The buffer can also become empty before it is flushed.
+    db.insert_buffered(T, &batch(&[(7, 7, Some(7))])).unwrap();
+    db.delete_rows(T, &[key(7)]).unwrap();
+    verify(&db, &expected).await;
+    db.flush_hot_buffer(T).unwrap();
+    assert_eq!(db.patch_log().total_entries(), 0);
+    verify(&db, &expected).await;
+}
+
+/// Mixed calls on buffered and materialized rows, including IDs that return
+/// in another cell after a delete.
+#[tokio::test]
+async fn buffered_and_stored_changes_match_a_row_model() {
+    for seed in 0..8u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut db = ChunkDb::open(path).unwrap();
+        let mut config = table(path);
+        if seed % 2 == 1 {
+            config = config.max_cell_rows(6);
+        }
+        db.create_table(config.build()).unwrap();
+        let mut model: BTreeMap<i64, Row> = BTreeMap::new();
+        let mut gone: Vec<i64> = vec![];
+        let mut state = seed + 1;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % n
+        };
+        for step in 0..160i64 {
+            let live: Vec<i64> = model.keys().copied().collect();
+            let mut some = |from: &[i64], n: usize| {
+                let mut ids: Vec<i64> = (0..n).map(|_| from[next(from.len())]).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            };
+            let action = some(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 1)[0];
+            match action {
+                0..=3 => {
+                    // Every other time, bring back IDs that were deleted.
+                    let new: Vec<i64> = (-8..400).filter(|id| !model.contains_key(id)).collect();
+                    let from = if step % 2 == 0 && !gone.is_empty() { &gone } else { &new };
+                    let rows: Vec<Row> = some(from, 4)
+                        .into_iter()
+                        .map(|id| (id, id.rem_euclid(5) + 16 * (step % 3), Some(step)))
+                        .collect();
+                    if action == 0 {
+                        db.insert(T, &batch(&rows)).unwrap();
+                    } else {
+                        db.insert_buffered(T, &batch(&rows)).unwrap();
+                    }
+                    model.extend(rows.iter().map(|r| (r.0, *r)));
+                    gone.retain(|id| !model.contains_key(id));
+                }
+                4..=7 if !live.is_empty() => {
+                    let rows: Vec<Row> = some(&live, 4)
+                        .into_iter()
+                        .map(|id| {
+                            let cell = model[&id].1.div_euclid(16) * 16;
+                            (id, cell + step % 16, (step % 5 != 0).then_some(-step))
+                        })
+                        .collect();
+                    db.update_rows(T, &batch(&rows)).unwrap();
+                    model.extend(rows.iter().map(|r| (r.0, *r)));
+                }
+                8..=9 if !live.is_empty() => {
+                    let ids = some(&live, 3);
+                    db.delete_rows(T, &ids.iter().map(|&id| key(id)).collect::<Vec<_>>())
+                        .unwrap();
+                    model.retain(|id, _| !ids.contains(id));
+                    gone.extend(ids);
+                }
+                10 => match step % 3 {
+                    0 => drop(db.flush_hot_buffer(T).unwrap()),
+                    1 => drop(db.compact(T).unwrap()),
+                    _ => drop(db.collect_garbage(T, Duration::ZERO).unwrap()),
+                },
+                _ => {
+                    drop(db);
+                    db = ChunkDb::open(path).unwrap();
+                }
+            }
+            let expected: Vec<_> = model.values().copied().collect();
+            assert_eq!(
+                rows(db.select_all(T).execute().await.unwrap()),
+                expected,
+                "seed {seed}, step {step}"
+            );
+            if step % 20 == 19 {
+                verify(&db, &expected).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn typed_aggregates_extreme_values_and_large_boolean_expressions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap();

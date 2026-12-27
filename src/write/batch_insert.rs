@@ -22,8 +22,11 @@ use crate::query::chunk_merger::{vertical_join, RowKey};
 use crate::storage::{
     chunk_path, write_table_parquet, CellCoordinate, ChunkCache, ChunkCoordinate,
 };
-use crate::write::patch_apply::{apply_patches, filter_batch, project_patches_to_schema, row_ids as batch_ids};
-use crate::write::patch_log::{PatchLog, PatchOp};
+use crate::write::patch_apply::{
+    apply_patches, filter_batch, find_buffered, merge_buffered, project_patches_to_schema,
+    row_ids as batch_ids,
+};
+use crate::write::patch_log::{PatchEntry, PatchLog, PatchOp};
 use crate::{ChunkDbError, Result};
 use crate::write::{CompactionResult, Compactor};
 use crate::config::table_config::RowIdStrategy;
@@ -59,6 +62,12 @@ pub struct RebalanceResult {
     pub cells_merged: usize,
     pub files_rewritten: usize,
     pub rows_rewritten: usize,
+}
+
+/// Where a live row is now. Changes to a buffered row stay in the buffer.
+struct LiveRow {
+    cell: CellCoordinate,
+    buffered: bool,
 }
 
 impl ChunkGrouper {
@@ -384,15 +393,16 @@ impl BatchInserter {
                 ));
             }
             let incoming: HashSet<u64> = ids.iter().copied().collect();
-            for entry in self
-                .patch_log
-                .get_patches(&hot_buffer_key(&self.config.name))
-            {
-                if let PatchOp::Insert(hot) = entry.op {
-                    if batch_ids(&hot)?.iter().any(|id| incoming.contains(id)) {
-                        return Err(ChunkDbError::Config("duplicate ID in hot buffer".into()));
-                    }
-                }
+            let buffered = self.buffered_entries();
+            if !find_buffered(&buffered, &incoming)?.is_empty() {
+                return Err(ChunkDbError::Config("duplicate ID in hot buffer".into()));
+            }
+            // Reusing an ID deleted from the buffer would insert it twice in
+            // the same buffer. Close the old incarnation first.
+            if buffered.iter().any(|entry| {
+                matches!(&entry.op, PatchOp::Delete(gone) if gone.iter().any(|id| incoming.contains(id)))
+            }) {
+                self.flush_hot_locked()?;
             }
         }
         let tx_id = self.catalog.next_transaction_id()?;
@@ -411,25 +421,30 @@ impl BatchInserter {
     /// the row's current physical leaf. Moving a row between rectangles is a
     /// delete+insert operation; rejecting it here prevents the historical
     /// failure mode where the row became invisible to pruning on its new key.
+    ///
+    /// Corrections to rows still in the hot buffer are journaled next to them,
+    /// in the same WAL transaction as those to materialized rows.
     pub fn update_rows(&self, batch: &RecordBatch) -> Result<u64> {
         let _write_guard = self.write_lock.lock().unwrap();
         let (batch, _) = self.prepare_batch(batch, true)?;
-        self.flush_hot_locked()?;
-        self.validate_update_routing(&batch)?;
         let row_ids = batch_ids(&batch)?;
-        let router = self.level_map.routing();
-        let mut by_cell: HashMap<(u16, u64), Vec<usize>> = HashMap::new();
-        for (index, &id) in row_ids.iter().enumerate() {
-            by_cell.entry(router.route(id)).or_default().push(index);
+        let current = self.locate_rows(row_ids)?;
+        for (id, target) in self.route_rows(&batch)? {
+            let cell = &current.get(&id).ok_or_else(|| missing_row(id))?.cell;
+            if *cell != target {
+                return Err(ChunkDbError::Config(format!(
+                    "update moves __row_id {id} from cell {cell:?} to {target:?}; use delete_rows + insert"
+                )));
+            }
         }
-        let mut ops = Vec::with_capacity(by_cell.len());
-        for ((level, bucket), indices) in by_cell {
-            let sub_batch = take_batch_rows(&batch, &indices)?;
-            ops.push((
-                patch_key(&self.config.name, level, bucket),
-                PatchOp::Update(sub_batch),
-            ));
+        let mut by_key: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (index, id) in row_ids.iter().enumerate() {
+            by_key.entry(self.change_key(&current[id])).or_default().push(index);
         }
+        let ops = by_key
+            .into_iter()
+            .map(|(key, indices)| Ok((key, PatchOp::Update(take_batch_rows(&batch, &indices)?))))
+            .collect::<Result<Vec<_>>>()?;
         let tx_id = self.catalog.next_transaction_id()?;
         self.patch_log.record_batch(tx_id, ops)?;
         Ok(tx_id)
@@ -438,31 +453,76 @@ impl BatchInserter {
     pub fn delete_rows(&self, ids: &[u64]) -> Result<u64> {
         let _write_guard = self.write_lock.lock().unwrap();
         validate_unique_ids(ids)?;
-        self.flush_hot_locked()?;
-        let existing = self.existing_rows(ids)?;
-        let mut by_cell: HashMap<(u16, u64), Vec<u64>> = HashMap::new();
+        let current = self.locate_rows(ids)?;
+        let mut by_key: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
         for &id in ids {
-            let cell = existing.get(&id).ok_or_else(|| missing_row(id))?;
-            by_cell
-                .entry((cell.row_level, cell.row_bucket))
-                .or_default()
-                .push(id);
+            let row = current.get(&id).ok_or_else(|| missing_row(id))?;
+            by_key.entry(self.change_key(row)).or_default().push(id);
         }
-        let ops = by_cell
+        let ops = by_key
             .into_iter()
-            .map(|((level, bucket), ids)| {
-                (
-                    patch_key(&self.config.name, level, bucket),
-                    PatchOp::Delete(ids),
-                )
-            })
+            .map(|(key, ids)| (key, PatchOp::Delete(ids)))
             .collect();
         let tx_id = self.catalog.next_transaction_id()?;
         self.patch_log.record_batch(tx_id, ops)?;
         Ok(tx_id)
     }
 
-    fn validate_update_routing(&self, batch: &RecordBatch) -> Result<()> {
+    /// Patch-log key holding the changes to a live row.
+    fn change_key(&self, row: &LiveRow) -> Vec<u8> {
+        let table = &self.config.name;
+        if row.buffered {
+            hot_buffer_key(table)
+        } else {
+            patch_key(table, row.cell.row_level, row.cell.row_bucket)
+        }
+    }
+
+    fn buffered_entries(&self) -> Vec<PatchEntry> {
+        self.patch_log
+            .get_patches(&hot_buffer_key(&self.config.name))
+    }
+
+    /// Find the live rows among `ids`, in the hot buffer or on disk. An ID in
+    /// the buffer supersedes a deleted row of the same ID in a base file.
+    fn locate_rows(&self, ids: &[u64]) -> Result<HashMap<u64, LiveRow>> {
+        let entries = self.buffered_entries();
+        let buffered = find_buffered(&entries, &ids.iter().copied().collect())?;
+        let stored: Vec<u64> = ids
+            .iter()
+            .copied()
+            .filter(|id| !buffered.contains_key(id))
+            .collect();
+        let live = |cell, buffered| LiveRow { cell, buffered };
+        let mut rows: HashMap<_, _> = self
+            .existing_rows(&stored)?
+            .into_iter()
+            .map(|(id, cell)| (id, live(cell, false)))
+            .collect();
+        if !buffered.is_empty() {
+            let batches: Vec<_> = entries
+                .iter()
+                .map(|entry| match &entry.op {
+                    PatchOp::Insert(rows) | PatchOp::Update(rows) => rows.clone(),
+                    PatchOp::Delete(_) => RecordBatch::new_empty(self.config.arrow_schema()),
+                })
+                .collect();
+            let positions: Vec<_> = buffered.into_values().collect();
+            let current = arrow::compute::interleave_record_batch(
+                &batches.iter().collect::<Vec<_>>(),
+                &positions,
+            )?;
+            rows.extend(
+                self.route_rows(&current)?
+                    .into_iter()
+                    .map(|(id, cell)| (id, live(cell, true))),
+            );
+        }
+        Ok(rows)
+    }
+
+    /// The leaf where each row belongs according to its partition values.
+    fn route_rows(&self, batch: &RecordBatch) -> Result<HashMap<u64, CellCoordinate>> {
         let row_id_idx = batch.schema().index_of("__row_id")?;
         let row_ids = batch
             .column(row_id_idx)
@@ -510,19 +570,7 @@ impl BatchInserter {
             )?;
             desired.insert(row_id, cell);
         }
-        drop(dimension_router);
-        drop(row_router);
-
-        let actual = self.existing_rows(row_ids.values())?;
-        for (id, desired_cell) in desired {
-            let actual_cell = actual.get(&id).ok_or_else(|| missing_row(id))?;
-            if *actual_cell != desired_cell {
-                return Err(ChunkDbError::Config(format!(
-                    "update moves __row_id {id} from cell {actual_cell:?} to {desired_cell:?}; use delete_rows + insert"
-                )));
-            }
-        }
-        Ok(())
+        Ok(desired)
     }
 
     /// Called only during exclusive database recovery, before a checkpoint.
@@ -537,11 +585,10 @@ impl BatchInserter {
                 "duplicate Snowflake ID {id} in table {table:?} during recovery"
             ))
         };
-        for entry in self.patch_log.get_patches(&hot_buffer_key(table)) {
+        for entry in self.buffered_entries() {
+            // Changes only name IDs that a previous insert introduced.
             let PatchOp::Insert(batch) = entry.op else {
-                return Err(ChunkDbError::Serialization(format!(
-                    "invalid hot buffer operation in table {table:?}"
-                )));
+                continue;
             };
             for &id in batch_ids(&batch)? {
                 floor = floor.max(next_after_id(id)?);
@@ -667,22 +714,20 @@ impl BatchInserter {
             return Ok(None);
         }
 
-        let mut batches = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            match &entry.op {
-                PatchOp::Insert(batch) => batches.push(batch.clone()),
-                other => {
-                    return Err(crate::ChunkDbError::Config(format!(
-                        "hot buffer for table '{}' contains a non-insert entry ({:?}) — \
-                         updates/deletes must go through the cell patch keys",
-                        self.config.name, other,
-                    )));
+        let merged = merge_buffered(&self.config.arrow_schema(), &entries)?;
+        let (prepared, _) = self.prepare_batch(&merged, false)?;
+        // Publish the allocator past every ID the buffer has used, including
+        // rows deleted before reaching a file.
+        let mut floor = None;
+        if matches!(self.config.row_id_strategy, RowIdStrategy::Snowflake) {
+            for entry in &entries {
+                if let PatchOp::Insert(rows) = &entry.op {
+                    if let Some(&last) = batch_ids(rows)?.iter().max() {
+                        floor = floor.max(Some(next_after_id(last)?));
+                    }
                 }
             }
         }
-
-        let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-        let (prepared, floor) = self.prepare_batch(&merged, false)?;
         let version = self.insert_locked(&prepared, &[(key, snapshot_tx)], floor)?;
         Ok(Some(version))
     }

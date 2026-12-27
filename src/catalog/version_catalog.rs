@@ -125,7 +125,12 @@ impl VersionCatalog {
         Ok(())
     }
 
-    /// Generate next transaction ID (monotonically increasing)
+    /// Generate next transaction ID (monotonically increasing).
+    ///
+    /// The counter reaches the disk with the next catalog publication, which
+    /// syncs everything written before it. An ID used only by the WAL is
+    /// recovered from its frame (see `observe_transactions`), and one that
+    /// reached neither was never acknowledged. Allocation needs no sync.
     pub fn next_transaction_id(&self) -> Result<u64> {
         let _guard = self.allocation.lock().unwrap();
         self.ensure_ready()?;
@@ -135,8 +140,17 @@ impl VersionCatalog {
             .ok_or_else(|| crate::ChunkDbError::Config("transaction ID space exhausted".into()))?;
         self.db.insert("__next_txn_id__", &next.to_be_bytes())?;
         self.next_txn_id.store(next, Ordering::SeqCst);
-        self.db.flush()?;
         Ok(txn_id)
+    }
+
+    /// Recovery must number new transactions after every replayed WAL frame.
+    pub(crate) fn observe_transactions(&self, newest: u64) -> Result<()> {
+        let next = newest
+            .checked_add(1)
+            .ok_or_else(|| crate::ChunkDbError::Config("transaction ID space exhausted".into()))?;
+        let _guard = self.allocation.lock().unwrap();
+        self.next_txn_id.fetch_max(next, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Get current transaction ID (for reads)

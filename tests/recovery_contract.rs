@@ -321,6 +321,34 @@ async fn committed_explicit_ids_survive_reopen_before_any_generated_write() {
 }
 
 #[tokio::test]
+async fn an_id_deleted_from_the_buffer_is_not_generated_again() {
+    // With no surviving row, only the deleted one records that 100 was used.
+    for (reopen, survivor) in [(false, true), (true, true), (false, false), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut db = ChunkDb::open(path).unwrap();
+        db.create_table(table("t", path).build()).unwrap();
+        db.insert_buffered("t", &explicit(&[(5, 50), (100, 1000)]))
+            .unwrap();
+        db.delete_rows("t", &[100]).unwrap();
+        if !survivor {
+            db.delete_rows("t", &[5]).unwrap();
+        }
+        if reopen {
+            drop(db);
+            db = ChunkDb::open(path).unwrap();
+        }
+        db.flush_hot_buffer("t").unwrap();
+        drop(db);
+        let db = ChunkDb::open(path).unwrap();
+        db.insert_buffered("t", &automatic(7)).unwrap();
+        let mut expected = vec![(5, 50), (101, 7)];
+        expected.retain(|row| survivor || row.0 != 5);
+        assert_eq!(rows(&db, "t").await, expected);
+    }
+}
+
+#[tokio::test]
 async fn integer_keys_keep_identity_across_buffer_update_and_reopen() {
     for bits in [8, 16, 32, 64] {
         for signed in [true, false] {

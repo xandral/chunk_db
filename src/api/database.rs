@@ -169,6 +169,9 @@ impl ChunkDb {
             &base_path.join("wal").join("patches.wal"),
             Some(&version_catalog),
         )?);
+        if let Some(newest) = patch_log.newest_tx() {
+            version_catalog.observe_transactions(newest)?;
+        }
         let chunk_cache = Arc::new(ChunkCache::new(1024));
 
         let db = Self {

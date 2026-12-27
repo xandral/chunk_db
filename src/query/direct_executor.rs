@@ -14,7 +14,7 @@ use crate::query::chunk_merger::{group_chunks_by_row_key, vertical_join, RowKey}
 use crate::query::filter::{CompositeFilter, Filter, FilterOp, FilterValue};
 use crate::query::pruning::prune_snapshot;
 use crate::storage::{chunk_path, ChunkCache, ChunkInfo};
-use crate::write::patch_apply::{align_schema, project_patches_to_schema};
+use crate::write::patch_apply::{align_schema, merge_buffered, project_patches_to_schema};
 use crate::write::patch_log::PatchMap;
 use crate::write::{apply_patches, PatchLog, PatchOp};
 use crate::{ChunkDbError, Result};
@@ -137,10 +137,18 @@ impl DirectExecutor {
         // The snapshot includes either buffered rows or their materialized
         // versions. Buffered IDs were checked against all live rows on write.
         if let Some(hot) = self.patches.get(&hot_buffer_key(&self.config.name)) {
+            let mut inserts = Vec::with_capacity(hot.len());
             for entry in hot {
                 if let PatchOp::Insert(batch) = &entry.op {
-                    batches.push(finish(align_schema(batch.clone(), &self.schema)?)?);
+                    inserts.push(align_schema(batch.clone(), &self.schema)?);
                 }
+            }
+            // Without corrections there is nothing to join or copy.
+            if inserts.len() < hot.len() {
+                inserts = vec![merge_buffered(&self.schema, hot)?];
+            }
+            for batch in inserts {
+                batches.push(finish(batch)?);
             }
         }
         if batches.is_empty() {

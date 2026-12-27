@@ -306,6 +306,11 @@ impl PatchLog {
         Ok(())
     }
 
+    pub(crate) fn newest_tx(&self) -> Option<u64> {
+        let map = self.patches.read().unwrap();
+        map.values().flatten().map(|entry| entry.tx_id).max()
+    }
+
     pub fn dirty_chunks(&self) -> Vec<ChunkKey> {
         let map = self.patches.read().unwrap();
         map.keys().cloned().collect()
