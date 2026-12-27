@@ -14,8 +14,10 @@ use crate::query::chunk_merger::{group_chunks_by_row_key, vertical_join, RowKey}
 use crate::query::filter::{CompositeFilter, Filter, FilterOp, FilterValue};
 use crate::query::pruning::prune_snapshot;
 use crate::storage::{chunk_path, ChunkCache, ChunkInfo};
-use crate::write::patch_apply::{align_schema, merge_buffered, project_patches_to_schema};
-use crate::write::patch_log::PatchMap;
+use crate::write::patch_apply::{
+    align_schema, merge_buffered, project_patches_to_schema, row_ids,
+};
+use crate::write::patch_log::{PatchEntry, PatchMap};
 use crate::write::{apply_patches, PatchLog, PatchOp};
 use crate::{ChunkDbError, Result};
 
@@ -179,10 +181,8 @@ impl DirectExecutor {
                 return Ok(batch);
             }
         }
-        // The base file's statistics may exclude new values. Keep every row
-        // group when applying patches, including deletes cached before filters.
-        let parquet_filters = if patches.is_empty() { filters } else { &[] };
-        let batches = chunks
+        let updated = self.matching_updates(patches, filters)?;
+        let reads = chunks
             .par_iter()
             .map(|chunk| {
                 let path = chunk_path(
@@ -191,10 +191,11 @@ impl DirectExecutor {
                     &chunk.coord,
                     chunk.version,
                 );
-                read_parquet_sync_with_pruning(path, parquet_filters, projection)
+                read_parquet_sync_with_pruning(path, filters, &updated, projection)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut batch = vertical_join(batches)?;
+        let complete = reads.iter().all(|(_, complete)| *complete);
+        let mut batch = vertical_join(reads.into_iter().map(|(batch, _)| batch).collect())?;
         // Physical column groups can be ordered differently from the table.
         if projection.is_none() {
             let schema = batch.schema();
@@ -211,11 +212,31 @@ impl DirectExecutor {
         if !patches.is_empty() {
             let projected = project_patches_to_schema(patches, &batch.schema())?;
             batch = apply_patches(batch, &projected)?;
-            if let Some((key, source)) = cached {
+            if let Some((key, source)) = cached.filter(|_| complete) {
                 self.chunk_cache.put(key, source, batch.clone());
             }
         }
         Ok(batch)
+    }
+
+    /// Sorted IDs of the rows with a pending correction that satisfies the
+    /// filters. File statistics describe the values before the correction, so
+    /// they cannot exclude these rows. A correction is a complete row: any
+    /// other one leaves its row outside the result, whatever the file holds.
+    fn matching_updates(&self, patches: &[PatchEntry], filters: &[Filter]) -> Result<Vec<u64>> {
+        if filters.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut updates = Vec::new();
+        for patch in patches {
+            if let PatchOp::Update(rows) = &patch.op {
+                updates.push(align_schema(rows.clone(), &self.schema)?);
+            }
+        }
+        let rows = arrow::compute::concat_batches(&self.schema, &updates)?;
+        let mut ids = row_ids(&apply_row_filters(rows, filters, None)?)?.to_vec();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     pub async fn count(&self, filters: &[Filter]) -> Result<i64> {
@@ -428,12 +449,17 @@ fn apply_row_filters(
     }
 }
 
-/// Synchronous Parquet reading with row group pruning (rayon-compatible)
+/// Synchronous Parquet reading with row group pruning (rayon-compatible).
+///
+/// `updated` holds the sorted IDs whose groups are read even if the stored
+/// values cannot match. The flag tells whether the result holds every row of
+/// the file.
 fn read_parquet_sync_with_pruning(
     path: PathBuf,
     filters: &[Filter],
+    updated: &[u64],
     projection: Option<&[String]>,
-) -> Result<RecordBatch> {
+) -> Result<(RecordBatch, bool)> {
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::ProjectionMask;
     use std::fs::File;
@@ -441,18 +467,16 @@ fn read_parquet_sync_with_pruning(
     let file = File::open(&path)?;
     let mut builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
 
-    // The caller supplies only predicates that are safe for this base file.
     // Missing columns are ignored here and evaluated after the vertical join.
     let metadata = builder.metadata().clone();
     let schema = builder.parquet_schema();
-
-    let mut valid_row_groups = Vec::new();
-
-    for i in 0..metadata.num_row_groups() {
-        if should_read_row_group(metadata.row_group(i), schema, filters) {
-            valid_row_groups.push(i);
-        }
-    }
+    let valid_row_groups: Vec<usize> = (0..metadata.num_row_groups())
+        .filter(|&i| {
+            let group = metadata.row_group(i);
+            should_read_row_group(group, schema, filters) || may_hold_ids(group, schema, updated)
+        })
+        .collect();
+    let complete = valid_row_groups.len() == metadata.num_row_groups();
 
     // An empty selection must stay empty. Omitting `with_row_groups` here
     // would mean "read every group" and silently undo successful pruning.
@@ -483,13 +507,37 @@ fn read_parquet_sync_with_pruning(
 
     if batches.is_empty() {
         // Use the actual Parquet schema instead of hardcoded Int64
-        return Ok(RecordBatch::new_empty(reader_schema));
+        return Ok((RecordBatch::new_empty(reader_schema), complete));
     }
 
-    Ok(arrow::compute::concat_batches(
-        &batches[0].schema(),
-        &batches,
-    )?)
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+    Ok((batch, complete))
+}
+
+/// Whether a row group may contain one of these sorted row IDs.
+fn may_hold_ids(
+    row_group: &parquet::file::metadata::RowGroupMetaData,
+    schema: &parquet::schema::types::SchemaDescriptor,
+    ids: &[u64],
+) -> bool {
+    use parquet::file::statistics::Statistics;
+    if ids.is_empty() {
+        return false;
+    }
+    let column = (0..schema.num_columns()).find(|&i| schema.column(i).name() == "__row_id");
+    let Some(Statistics::Int64(limits)) =
+        column.and_then(|i| row_group.column(i).statistics())
+    else {
+        return true;
+    };
+    // Parquet stores the unsigned limits in a signed type.
+    match (limits.min_opt(), limits.max_opt()) {
+        (Some(&min), Some(&max)) if min as u64 <= max as u64 => {
+            let next = ids.partition_point(|&id| id < min as u64);
+            ids.get(next).is_some_and(|&id| id <= max as u64)
+        }
+        _ => true,
+    }
 }
 
 /// Simple row group pruning using Parquet statistics
