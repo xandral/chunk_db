@@ -9,7 +9,7 @@ use crate::concurrency::CompactionLock;
 use crate::config::table_config::{RowIdStrategy, TableConfig};
 use crate::partitioning::{ColumnGroupMapper, DimensionMap, LevelMap, SplitAxis};
 use crate::query::{DirectExecutor, QueryBuilder};
-use crate::storage::ChunkCache;
+use crate::storage::{ChunkCache, ChunkInfo, Manifest};
 use crate::write::{AutoCompactionConfig, CompactionHandle};
 use crate::write::{BatchInserter, PatchLog, StreamConfig, StreamInserter};
 use crate::{ChunkDbError, Result};
@@ -31,6 +31,8 @@ struct TableState {
     /// Serializes table writes and garbage collection. Queries never take it:
     /// see `VersionCatalog::capture`.
     write_lock: Arc<Mutex<()>>,
+    /// The list of current files for programs outside this library.
+    manifest: Arc<Manifest>,
 }
 
 // On case- or normalization-insensitive volumes distinct catalog names can
@@ -121,6 +123,7 @@ fn build_table_state(
     )?);
 
     Ok(TableState {
+        manifest: Arc::new(Manifest::new(&config, &column_mapper)),
         config: Arc::new(config),
         chunks_id,
         hash_registries: Arc::new(hash_registries),
@@ -189,6 +192,10 @@ impl ChunkDb {
         };
         db.recover_row_ids()?;
         db.patch_log.checkpoint()?;
+        // A crash may have come between a publication and its manifest.
+        for state in db.tables.values() {
+            db.refresh_manifest(state)?;
+        }
         Ok(db)
     }
 
@@ -237,6 +244,7 @@ impl ChunkDb {
         std::fs::create_dir(table_path.join("chunks"))?;
         let table_state =
             build_table_state(&self.catalog_db, &self.version_catalog, config.clone())?;
+        self.refresh_manifest(&table_state)?;
         self.version_catalog.save_table_config(&config)?;
         self.tables.insert(table_name, table_state);
         Ok(())
@@ -267,7 +275,15 @@ impl ChunkDb {
             self.chunk_cache.clone(),
             self.compaction_lock.clone(),
             table_state.write_lock.clone(),
+            table_state.manifest.clone(),
         )
+    }
+
+    /// List the current files on disk. Fails before the caller relies on it.
+    fn refresh_manifest(&self, state: &TableState) -> Result<Arc<[ChunkInfo]>> {
+        let (chunks, ()) = self.version_catalog.capture(&state.config.name, || ())?;
+        state.manifest.update(&chunks)?;
+        Ok(chunks)
     }
 
     /// Insert a batch into a table
@@ -412,6 +428,10 @@ impl ChunkDb {
 
     /// Reclaim unreferenced versions. Active executors pin their original
     /// files independently of the minimum retention age.
+    ///
+    /// `min_age` protects other programs that read the files through
+    /// `manifest.json`. It counts from the moment when a file leaves the
+    /// manifest, so it must exceed the duration of their longest read.
     pub fn collect_garbage(
         &self,
         table_name: &str,
@@ -431,12 +451,15 @@ impl ChunkDb {
             )));
         }
 
+        // No durable manifest may list a file that is about to disappear.
+        let current = self.refresh_manifest(state)?;
+        state.manifest.sync()?;
         let entries: Vec<_> =
             std::fs::read_dir(&chunks_dir)?.collect::<std::io::Result<Vec<_>>>()?;
-        let mut live: HashSet<String> = self.live_chunk_files(table_name)?.into_iter().collect();
-        for pinned in self.version_catalog.pinned_chunks(table_name) {
+        let mut live = HashSet::new();
+        for list in [current].into_iter().chain(self.version_catalog.pinned_chunks(table_name)) {
             live.extend(
-                pinned.iter().map(|chunk| {
+                list.iter().map(|chunk| {
                     crate::storage::format_chunk_filename(&chunk.coord, chunk.version)
                 }),
             );

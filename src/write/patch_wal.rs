@@ -147,8 +147,7 @@ impl PatchWal {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        File::open(parent)?.sync_all()?;
-        Ok(())
+        crate::storage::sync_dir(parent)
     }
 }
 

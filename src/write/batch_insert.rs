@@ -20,7 +20,7 @@ use crate::partitioning::{
 };
 use crate::query::chunk_merger::{vertical_join, RowKey};
 use crate::storage::{
-    chunk_path, write_table_parquet, CellCoordinate, ChunkCache, ChunkCoordinate,
+    chunk_path, write_table_parquet, CellCoordinate, ChunkCache, ChunkCoordinate, Manifest,
 };
 use crate::write::patch_apply::{
     apply_patches, filter_batch, find_buffered, merge_buffered, project_patches_to_schema,
@@ -93,6 +93,7 @@ pub struct BatchInserter {
     compaction_lock: Arc<CompactionLock>,
     /// Shared per-table lock protecting the read/merge/write/catalog sequence.
     write_lock: Arc<Mutex<()>>,
+    manifest: Arc<Manifest>,
 }
 
 impl BatchInserter {
@@ -107,6 +108,7 @@ impl BatchInserter {
         chunk_cache: Arc<ChunkCache>,
         compaction_lock: Arc<CompactionLock>,
         write_lock: Arc<Mutex<()>>,
+        manifest: Arc<Manifest>,
     ) -> Self {
         let column_mapper = ColumnGroupMapper::new(&config);
         let base_path = PathBuf::from(&config.storage.base_path);
@@ -122,7 +124,25 @@ impl BatchInserter {
             chunk_cache,
             compaction_lock,
             write_lock,
+            manifest,
         }
+    }
+
+    /// Run one operation as the only writer of the table. Afterwards list its
+    /// files for external readers, also when a later step failed: the earlier
+    /// ones may have been published. The operation is already durable, so an
+    /// outdated manifest is not a reason to report it as failed.
+    fn exclusive<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.write_lock.lock().unwrap();
+        let result = operation();
+        let listed = self
+            .catalog
+            .capture(&self.config.name, || ())
+            .and_then(|(chunks, ())| self.manifest.update(&chunks));
+        if let Err(error) = listed {
+            tracing::warn!(table = %self.config.name, %error, "manifest not updated");
+        }
+        result
     }
 
     /// Insert a batch of data
@@ -130,10 +150,11 @@ impl BatchInserter {
     /// The configured identity is derived when omitted. A later insert may
     /// replace an existing ID in the same leaf. Moving an ID requires a delete.
     pub fn insert(&self, batch: &RecordBatch) -> Result<u64> {
-        let _write_guard = self.write_lock.lock().unwrap();
-        let (prepared, floor) = self.prepare_batch(batch, false)?;
-        self.flush_hot_locked()?;
-        self.insert_locked(&prepared, &[], floor)
+        self.exclusive(|| {
+            let (prepared, floor) = self.prepare_batch(batch, false)?;
+            self.flush_hot_locked()?;
+            self.insert_locked(&prepared, &[], floor)
+        })
     }
 
     fn insert_locked(
@@ -356,7 +377,10 @@ impl BatchInserter {
     /// Durable (fsynced) and visible to queries on return; materialized to
     /// Parquet later by `flush_hot`.
     pub fn buffer_insert(&self, batch: &RecordBatch) -> Result<u64> {
-        let _write_guard = self.write_lock.lock().unwrap();
+        self.exclusive(|| self.buffer_locked(batch))
+    }
+
+    fn buffer_locked(&self, batch: &RecordBatch) -> Result<u64> {
         let (prepared, floor) = self.prepare_batch(batch, false)?;
         let ids = batch_ids(&prepared)?;
         // Buffered writes are append-only. Otherwise filtering a hot row
@@ -679,8 +703,7 @@ impl BatchInserter {
     /// into chunk files. Catalog publication includes the last buffered
     /// transaction so a restart never replays materialized inserts.
     pub fn flush_hot(&self) -> Result<Option<u64>> {
-        let _guard = self.write_lock.lock().unwrap();
-        self.flush_hot_locked()
+        self.exclusive(|| self.flush_hot_locked())
     }
 
     fn flush_hot_locked(&self) -> Result<Option<u64>> {
@@ -721,11 +744,12 @@ impl BatchInserter {
     }
 
     pub(crate) fn compact(&self) -> Result<CompactionResult> {
-        let _guard = self.write_lock.lock().unwrap();
-        let mut result = self.compactor().compact_all(&self.config.name)?;
-        self.flush_hot_locked()?;
-        result.cells_merged = self.rebalance_locked()?.cells_merged;
-        Ok(result)
+        self.exclusive(|| {
+            let mut result = self.compactor().compact_all(&self.config.name)?;
+            self.flush_hot_locked()?;
+            result.cells_merged = self.rebalance_locked()?.cells_merged;
+            Ok(result)
+        })
     }
 
     /// Coalesce underfilled local hash/range siblings after deletes have been
@@ -733,8 +757,7 @@ impl BatchInserter {
     /// avoid split/merge oscillation; `ChunkDb::compact` invokes this once the
     /// row-cell patch log is clean, and callers may trigger it explicitly.
     pub fn rebalance_underfilled(&self) -> Result<RebalanceResult> {
-        let _write_guard = self.write_lock.lock().unwrap();
-        self.rebalance_locked()
+        self.exclusive(|| self.rebalance_locked())
     }
 
     fn rebalance_locked(&self) -> Result<RebalanceResult> {

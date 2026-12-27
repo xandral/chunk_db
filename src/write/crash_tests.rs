@@ -133,6 +133,33 @@ fn rows_after(op: &str, committed: bool) -> Vec<(i64, i64)> {
     expected
 }
 
+/// The rows that another program would read from the listed files.
+fn listed_rows(table: &std::path::Path) -> Vec<(i64, i64)> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Int64Type, UInt64Type};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
+    let manifest = std::fs::read(table.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest["column_groups"], serde_json::json!([["id"], ["v"]]));
+    let mut groups = [const { std::collections::BTreeMap::new() }; 2];
+    for file in manifest["files"].as_array().unwrap() {
+        let path = table.join(file["path"].as_str().unwrap());
+        let reader = ParquetRecordBatchReader::try_new(std::fs::File::open(path).unwrap(), 1024);
+        for batch in reader.unwrap() {
+            let batch = batch.unwrap();
+            let ids = batch.column(0).as_primitive::<UInt64Type>().values();
+            let values = batch.column(1).as_primitive::<Int64Type>().values();
+            for (id, value) in ids.iter().zip(values) {
+                let group = &mut groups[file["column_group"].as_u64().unwrap() as usize];
+                assert_eq!(group.insert(*id, *value), None, "row {id} is listed twice");
+            }
+        }
+    }
+    let [ids, values] = groups;
+    assert!(ids.keys().eq(values.keys()));
+    ids.into_values().zip(values.into_values()).collect()
+}
+
 fn worker(op: &str, phase: &str) -> ! {
     std::fs::create_dir("fresh").unwrap();
     let db = prepare("fresh", op, None);
@@ -184,6 +211,7 @@ fn interrupted_writes_publish_whole_batches() {
         "first_file",
         "before_catalog",
         "catalog_durable",
+        "manifest",
         "ack",
         "gc",
     ][..];
@@ -214,8 +242,20 @@ fn interrupted_writes_publish_whole_batches() {
             let path = path.to_str().unwrap();
             let committed = !matches!(phase, "first_file" | "before_catalog" | "wal_header");
             let expected = rows_after(op, committed);
+            // Even before recovery the manifest lists one state of the files:
+            // the new one only when the write also had the time to list it.
+            let table = dir.path().join("fresh").join(TABLE);
+            let whole = matches!(op, "compact" | "flush" | "insert");
+            let listed = matches!(phase, "ack" | "gc") && whole;
+            let stored = if listed { &expected[..] } else { BASE };
+            if op != "flush_amended" {
+                assert_eq!(listed_rows(&table), stored, "{scenario}");
+            }
             let db = ChunkDb::open(path).unwrap();
             verify(&db, &expected);
+            if committed && whole {
+                assert_eq!(listed_rows(&table), expected, "{scenario}");
+            }
             if matches!(op, "flush" | "compact") {
                 assert_eq!(db.patch_log().total_entries() == 0, committed, "{scenario}");
             }

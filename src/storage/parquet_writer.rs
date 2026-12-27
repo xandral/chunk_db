@@ -257,8 +257,7 @@ fn sync_parquet(file: &File, path: &Path) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    super::sync_dir(parent)
 }
 
 #[cfg(test)]
