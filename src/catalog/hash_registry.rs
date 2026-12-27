@@ -1,7 +1,4 @@
-use sled::Db;
-use std::sync::Arc;
 use xxhash_rust::xxh3::xxh3_64;
-use crate::config::table_config::HashStrategy;
 use crate::Result;
 
 /// Maximum local hash refinement. The arithmetic also checks the configured
@@ -40,20 +37,15 @@ pub fn hash_bucket_at_level(raw_hash: u64, base_buckets: u64, level: u16) -> Res
 
 /// Registry for hash partitioning
 ///
-/// Currently implements only PureHash strategy (stateless xxh3 hashing).
-/// Future strategies (e.g., Counter for sequential assignment) could be added here.
+/// Implements the only strategy, PureHash: stateless xxh3 hashing.
 #[derive(Debug, Clone)]
 pub struct HashRegistry {
     num_buckets: u64,
 }
 
 impl HashRegistry {
-    pub fn new(_db: Arc<Db>, _column_name: &str, num_buckets: u64, _strategy: HashStrategy) -> Self {
-        // Note: db, column_name, and strategy parameters are kept for API compatibility
-        // but not used by PureHash strategy. Future strategies may require them.
-        Self {
-            num_buckets,
-        }
+    pub fn new(num_buckets: u64) -> Self {
+        Self { num_buckets }
     }
 
     /// Get bucket for a string value using xxh3 hash

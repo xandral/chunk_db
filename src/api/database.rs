@@ -9,7 +9,10 @@ use crate::concurrency::CompactionLock;
 use crate::config::table_config::{RowIdStrategy, TableConfig};
 use crate::partitioning::{ColumnGroupMapper, DimensionMap, LevelMap, SplitAxis};
 use crate::query::{DirectExecutor, QueryBuilder};
-use crate::storage::{ChunkCache, ChunkInfo, Manifest};
+use crate::storage::manifest::MANIFEST_FILE;
+use crate::storage::{
+    create_dirs, read_format, sync_dir, write_format, ChunkCache, ChunkInfo, Manifest,
+};
 use crate::write::{AutoCompactionConfig, CompactionHandle};
 use crate::write::{BatchInserter, PatchLog, StreamConfig, StreamInserter};
 use crate::{ChunkDbError, Result};
@@ -64,7 +67,6 @@ fn chunks_id(base: &Path, table: &str) -> Result<DirectoryId> {
 /// Main database handle
 pub struct ChunkDb {
     base_path: PathBuf,
-    catalog_db: Arc<sled::Db>,
     version_catalog: Arc<VersionCatalog>,
     tables: HashMap<String, TableState>,
     patch_log: Arc<PatchLog>,
@@ -75,11 +77,7 @@ pub struct ChunkDb {
 
 /// Build the per-table runtime state (hash registries, column mapper, level
 /// map) from a persisted config — shared by `open` and `create_table`.
-fn build_table_state(
-    catalog_db: &Arc<sled::Db>,
-    version_catalog: &VersionCatalog,
-    config: TableConfig,
-) -> Result<TableState> {
+fn build_table_state(version_catalog: &VersionCatalog, config: TableConfig) -> Result<TableState> {
     config.validate()?;
     let chunks_id = chunks_id(Path::new(&config.storage.base_path), &config.name)?;
 
@@ -87,14 +85,7 @@ fn build_table_state(
         .partitioning
         .hash_dimensions
         .iter()
-        .map(|dim| {
-            HashRegistry::new(
-                catalog_db.clone(),
-                &dim.column,
-                dim.num_buckets,
-                dim.strategy.clone(),
-            )
-        })
+        .map(|dim| HashRegistry::new(dim.num_buckets))
         .collect();
 
     let column_mapper = ColumnGroupMapper::new(&config);
@@ -135,15 +126,24 @@ fn build_table_state(
 }
 
 impl ChunkDb {
-    /// Open or create a ChunkDB instance
+    /// Open or create a ChunkDB instance. Fails, without changing anything, on
+    /// a database written in a more recent format or restored in part.
     pub fn open(base_path: &str) -> Result<Self> {
         let base_path = PathBuf::from(base_path);
-        std::fs::create_dir_all(&base_path)?;
+        create_dirs(&base_path)?;
         let base_path = base_path.canonicalize()?;
+        let format = read_format(&base_path)?;
 
-        let catalog_path = base_path.join("catalog");
-        let catalog_db = Arc::new(sled::open(&catalog_path)?);
-        let version_catalog = Arc::new(VersionCatalog::open(catalog_path.join("versions"))?);
+        let catalog_path = base_path.join("catalog").join("versions");
+        if format.is_some() && !catalog_path.try_exists()? {
+            return Err(ChunkDbError::Serialization(format!(
+                "missing catalog for an existing database at {}. Restore the complete database \
+                 backup",
+                catalog_path.display()
+            )));
+        }
+        create_dirs(&catalog_path)?;
+        let version_catalog = Arc::new(VersionCatalog::open(&catalog_path)?);
 
         // Load existing tables from catalog
         let mut tables = HashMap::new();
@@ -157,7 +157,7 @@ impl ChunkDb {
                     )));
                 }
                 config.storage.base_path = base_path.to_string_lossy().into_owned();
-                let table_state = build_table_state(&catalog_db, &version_catalog, config)?;
+                let table_state = build_table_state(&version_catalog, config)?;
                 tables.insert(table_name, table_state);
             }
         }
@@ -183,7 +183,6 @@ impl ChunkDb {
 
         let db = Self {
             base_path,
-            catalog_db,
             version_catalog,
             tables,
             patch_log,
@@ -195,6 +194,11 @@ impl ChunkDb {
         // A crash may have come between a publication and its manifest.
         for state in db.tables.values() {
             db.refresh_manifest(state)?;
+        }
+        // From here on, a missing part means an incomplete copy.
+        if format.is_none() {
+            sync_dir(&catalog_path)?;
+            write_format(&db.base_path)?;
         }
         Ok(db)
     }
@@ -230,24 +234,39 @@ impl ChunkDb {
                 "table '{table_name}' already exists with a different configuration"
             )));
         }
-        // Claim a fresh physical directory. Reusing an existing one would
-        // let this table's GC remove files owned by another catalog entry.
-        let table_path = self.base_path.join(&table_name);
-        if let Err(error) = std::fs::create_dir(&table_path) {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(ChunkDbError::Config(format!(
-                    "table directory already in use for {table_name:?}"
-                )));
-            }
-            return Err(error.into());
-        }
-        std::fs::create_dir(table_path.join("chunks"))?;
-        let table_state =
-            build_table_state(&self.catalog_db, &self.version_catalog, config.clone())?;
+        self.claim_directory(&table_name)?;
+        let table_state = build_table_state(&self.version_catalog, config.clone())?;
         self.refresh_manifest(&table_state)?;
         self.version_catalog.save_table_config(&config)?;
         self.tables.insert(table_name, table_state);
         Ok(())
+    }
+
+    /// Give a new table its own directory. Taking one that holds anything
+    /// would let this table's GC remove files owned by another catalog entry.
+    /// The only exception is what an interrupted `create_table` leaves behind.
+    fn claim_directory(&self, table: &str) -> Result<()> {
+        let root = self.base_path.join(table);
+        let chunks = root.join("chunks");
+        if root.symlink_metadata().is_ok() {
+            let leftovers = ["chunks", MANIFEST_FILE, "manifest.json.tmp"];
+            let mut unused = true;
+            for entry in std::fs::read_dir(&root)? {
+                let name = entry?.file_name();
+                unused &= leftovers.iter().any(|leftover| name == *leftover);
+            }
+            if unused && chunks.symlink_metadata().is_ok() {
+                let id = chunks_id(&self.base_path, table)?;
+                unused = std::fs::read_dir(&chunks)?.next().is_none()
+                    && self.tables.values().all(|state| state.chunks_id != id);
+            }
+            if !unused {
+                return Err(ChunkDbError::Config(format!(
+                    "table directory already in use for {table:?}"
+                )));
+            }
+        }
+        create_dirs(&chunks)
     }
 
     /// Create a table from YAML config file

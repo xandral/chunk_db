@@ -45,7 +45,7 @@ impl PatchWal {
     pub fn open(path: &Path, create: bool) -> Result<(Self, Vec<WalRecord>)> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         if create {
-            std::fs::create_dir_all(parent)?;
+            crate::storage::create_dirs(parent)?;
         } else if !path.try_exists()? {
             return Err(ChunkDbError::Serialization(format!(
                 "missing WAL for an existing database at {}. Restore the complete database backup",

@@ -177,6 +177,116 @@ async fn incomplete_restore_fails_without_recreating_the_wal() {
     );
 }
 
+/// Every file below a directory, with its content.
+fn contents(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(contents(&path));
+            files.insert(path, vec![]);
+        } else {
+            let content = fs::read(&path).unwrap();
+            files.insert(path, content);
+        }
+    }
+    files
+}
+
+#[tokio::test]
+async fn an_unsupported_or_partial_database_is_refused_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let marker = dir.path().join("FORMAT");
+    let mut db = ChunkDb::open(path).unwrap();
+    db.create_table(table("t", path).build()).unwrap();
+    db.insert_buffered("t", &automatic(10)).unwrap();
+    drop(db);
+    let current = fs::read_to_string(&marker).unwrap();
+    assert_eq!(current, "chunk_db format 1\n");
+
+    for text in ["chunk_db format 2\n", "chunk_db format 4294967295\n", "", "1\n", "chunk_db\n"] {
+        fs::write(&marker, text).unwrap();
+        let before = contents(dir.path());
+        assert!(matches!(ChunkDb::open(path), Err(ChunkDbError::Config(_))), "{text:?}");
+        assert!(contents(dir.path()) == before, "{text:?}");
+    }
+    fs::write(&marker, &current).unwrap();
+    // A copy without its catalog must not become a new, empty database.
+    let backup = tempfile::tempdir().unwrap();
+    for missing in ["catalog/versions", "catalog"] {
+        let saved = backup.path().join("saved");
+        fs::rename(dir.path().join(missing), &saved).unwrap();
+        let before = contents(dir.path());
+        assert!(matches!(ChunkDb::open(path), Err(ChunkDbError::Serialization(e))
+            if e.contains("missing catalog")));
+        assert!(contents(dir.path()) == before, "{missing}");
+        fs::rename(saved, dir.path().join(missing)).unwrap();
+    }
+    // Databases written before the marker existed are read and marked.
+    fs::remove_file(&marker).unwrap();
+    let db = ChunkDb::open(path).unwrap();
+    assert_eq!(rows(&db, "t").await, [(0, 10)]);
+    assert_eq!(fs::read_to_string(&marker).unwrap(), current);
+}
+
+#[tokio::test]
+async fn an_interrupted_table_creation_can_be_repeated() {
+    // What a crash can leave, in the order of creation.
+    let steps: [&[&str]; 4] = [
+        &["t/"],
+        &["t/", "t/chunks/"],
+        &["t/", "t/chunks/", "t/manifest.json.tmp"],
+        &["t/", "t/chunks/", "t/manifest.json"],
+    ];
+    for leftovers in steps {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        drop(ChunkDb::open(path).unwrap());
+        for name in leftovers {
+            let leftover = dir.path().join(name);
+            if name.ends_with('/') {
+                fs::create_dir(leftover).unwrap();
+            } else {
+                fs::write(leftover, "{").unwrap();
+            }
+        }
+        let mut db = ChunkDb::open(path).unwrap();
+        db.create_table(table("t", path).build()).unwrap();
+        // Repeating a finished creation is not an error either.
+        db.create_table(table("t", path).build()).unwrap();
+        db.insert("t", &automatic(10)).unwrap();
+        drop(db);
+        assert_eq!(rows(&ChunkDb::open(path).unwrap(), "t").await, [(0, 10)]);
+    }
+}
+
+#[tokio::test]
+async fn a_new_table_never_takes_a_directory_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let mut db = ChunkDb::open(path).unwrap();
+    db.create_table(table("Empty", path).build()).unwrap();
+    fs::create_dir_all(dir.path().join("notes/chunks")).unwrap();
+    fs::write(dir.path().join("notes/todo.txt"), "keep").unwrap();
+    fs::create_dir_all(dir.path().join("orphan/chunks")).unwrap();
+    fs::write(dir.path().join("orphan/chunks/chunk_r0_c0_v1.parquet"), "keep").unwrap();
+    fs::write(dir.path().join("file"), "keep").unwrap();
+    let mut names = vec!["catalog", "wal", "notes", "orphan", "file", "FORMAT"];
+    if dir.path().join("empty").exists() {
+        // This volume ignores case: the directory belongs to "Empty".
+        names.push("empty");
+    }
+    let before = contents(dir.path());
+    for name in names {
+        assert!(db.create_table(table(name, path).build()).is_err(), "{name}");
+        assert!(db.insert(name, &automatic(1)).is_err(), "{name}");
+    }
+    assert!(contents(dir.path()) == before);
+    db.insert("Empty", &automatic(10)).unwrap();
+    assert_eq!(rows(&db, "Empty").await, [(0, 10)]);
+}
+
 #[tokio::test]
 async fn rejected_explicit_ids_do_not_consume_the_global_allocator() {
     let dir = tempfile::tempdir().unwrap();
