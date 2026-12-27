@@ -2,7 +2,7 @@
 //! expressions and limited queries. Validity comes from Arrow's null bitmap.
 use crate::{ChunkDbError, Result};
 use arrow::array::*;
-use arrow::datatypes::DataType;
+use arrow::datatypes::*;
 
 #[derive(Default)]
 pub(crate) struct NumericStats {
@@ -10,8 +10,42 @@ pub(crate) struct NumericStats {
     sum: i128,
     min: Option<i128>,
     max: Option<i128>,
-    float_sum: f64,
-    is_float: bool,
+    /// Present for a floating-point column, even without rows.
+    float: Option<FloatStats>,
+}
+
+/// Neumaier's compensated sum: `lost` collects what each addition rounds away.
+/// Every NaN reaches all the results.
+#[derive(Default)]
+struct FloatStats {
+    sum: f64,
+    lost: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl FloatStats {
+    fn add(&mut self, value: f64) {
+        let sum = self.sum + value;
+        self.lost += if self.sum.abs() >= value.abs() {
+            (self.sum - sum) + value
+        } else {
+            (value - sum) + self.sum
+        };
+        self.sum = sum;
+        let wins = |better: bool| better || value.is_nan();
+        self.min = Some(self.min.filter(|m| !wins(value < *m)).unwrap_or(value));
+        self.max = Some(self.max.filter(|m| !wins(value > *m)).unwrap_or(value));
+    }
+
+    fn sum(&self) -> f64 {
+        // The correction has no meaning after an infinity or an overflow.
+        if self.sum.is_finite() {
+            self.sum + self.lost
+        } else {
+            self.sum
+        }
+    }
 }
 
 impl NumericStats {
@@ -20,47 +54,17 @@ impl NumericStats {
         for batch in batches {
             let array = batch.column(batch.schema().index_of(column)?);
             stats.count += (array.len() - array.null_count()) as u64;
-            macro_rules! integers {
-                ($ty:ty) => {{
-                    let values = array.as_any().downcast_ref::<$ty>().unwrap();
-                    for value in values.iter().flatten() {
-                        let value = i128::from(value);
-                        stats.sum += value;
-                        stats.min = Some(stats.min.map_or(value, |m| m.min(value)));
-                        stats.max = Some(stats.max.map_or(value, |m| m.max(value)));
-                    }
-                }};
-            }
             match array.data_type() {
-                DataType::Int8 => integers!(Int8Array),
-                DataType::Int16 => integers!(Int16Array),
-                DataType::Int32 => integers!(Int32Array),
-                DataType::Int64 => integers!(Int64Array),
-                DataType::UInt8 => integers!(UInt8Array),
-                DataType::UInt16 => integers!(UInt16Array),
-                DataType::UInt32 => integers!(UInt32Array),
-                DataType::UInt64 => integers!(UInt64Array),
-                DataType::Float32 => {
-                    stats.is_float = true;
-                    stats.float_sum += array
-                        .as_any()
-                        .downcast_ref::<Float32Array>()
-                        .unwrap()
-                        .iter()
-                        .flatten()
-                        .map(f64::from)
-                        .sum::<f64>();
-                }
-                DataType::Float64 => {
-                    stats.is_float = true;
-                    stats.float_sum += array
-                        .as_any()
-                        .downcast_ref::<Float64Array>()
-                        .unwrap()
-                        .iter()
-                        .flatten()
-                        .sum::<f64>();
-                }
+                DataType::Int8 => stats.add_integers::<Int8Type>(array),
+                DataType::Int16 => stats.add_integers::<Int16Type>(array),
+                DataType::Int32 => stats.add_integers::<Int32Type>(array),
+                DataType::Int64 => stats.add_integers::<Int64Type>(array),
+                DataType::UInt8 => stats.add_integers::<UInt8Type>(array),
+                DataType::UInt16 => stats.add_integers::<UInt16Type>(array),
+                DataType::UInt32 => stats.add_integers::<UInt32Type>(array),
+                DataType::UInt64 => stats.add_integers::<UInt64Type>(array),
+                DataType::Float32 => stats.add_floats::<Float32Type>(array),
+                DataType::Float64 => stats.add_floats::<Float64Type>(array),
                 other => {
                     return Err(ChunkDbError::InvalidQuery(format!(
                         "numeric aggregate on {column} does not support {other:?}"
@@ -71,10 +75,33 @@ impl NumericStats {
         Ok(stats)
     }
 
+    fn add_integers<T: ArrowPrimitiveType>(&mut self, array: &ArrayRef)
+    where
+        i128: From<T::Native>,
+    {
+        for value in array.as_primitive::<T>().iter().flatten() {
+            let value = i128::from(value);
+            self.sum += value;
+            self.min = Some(self.min.map_or(value, |m| m.min(value)));
+            self.max = Some(self.max.map_or(value, |m| m.max(value)));
+        }
+    }
+
+    fn add_floats<T: ArrowPrimitiveType>(&mut self, array: &ArrayRef)
+    where
+        f64: From<T::Native>,
+    {
+        let stats = self.float.get_or_insert_with(FloatStats::default);
+        for value in array.as_primitive::<T>().iter().flatten() {
+            stats.add(f64::from(value));
+        }
+    }
+
     fn require_integer(&self) -> Result<()> {
-        if self.is_float {
+        if self.float.is_some() {
             return Err(ChunkDbError::InvalidQuery(
-                "integer aggregate requires an integer column".into(),
+                "integer aggregate on a floating-point column; use sum_f64, min_f64 or max_f64"
+                    .into(),
             ));
         }
         Ok(())
@@ -89,7 +116,7 @@ impl NumericStats {
         if self.count == 0 {
             return 0.0;
         }
-        (self.sum as f64 + self.float_sum) / self.count as f64
+        self.sum_f64() / self.count as f64
     }
 
     pub fn min(&self) -> Result<Option<i64>> {
@@ -100,6 +127,20 @@ impl NumericStats {
     pub fn max(&self) -> Result<Option<i64>> {
         self.require_integer()?;
         self.max.map(as_i64).transpose()
+    }
+
+    pub fn sum_f64(&self) -> f64 {
+        self.float.as_ref().map_or(self.sum as f64, FloatStats::sum)
+    }
+
+    pub fn min_f64(&self) -> Option<f64> {
+        let integer = self.min.map(|v| v as f64);
+        self.float.as_ref().map_or(integer, |float| float.min)
+    }
+
+    pub fn max_f64(&self) -> Option<f64> {
+        let integer = self.max.map(|v| v as f64);
+        self.float.as_ref().map_or(integer, |float| float.max)
     }
 }
 

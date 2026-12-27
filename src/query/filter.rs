@@ -2,8 +2,23 @@
 pub enum FilterValue {
     Int(i64),
     UInt(u64),
+    Float(f64),
     String(String),
     Bool(bool),
+}
+
+impl FilterValue {
+    /// This value as the bound of a comparison with a floating-point column.
+    /// `None` for NaN, which would never match, and for an integer that `f64`
+    /// would round to a different number.
+    pub(crate) fn as_float_bound(&self) -> Option<f64> {
+        match *self {
+            FilterValue::Float(v) => (!v.is_nan()).then_some(v),
+            FilterValue::Int(v) => (v as f64 as i128 == i128::from(v)).then_some(v as f64),
+            FilterValue::UInt(v) => (v as f64 as i128 == i128::from(v)).then_some(v as f64),
+            FilterValue::String(_) | FilterValue::Bool(_) => None,
+        }
+    }
 }
 
 impl From<i64> for FilterValue {
@@ -21,6 +36,20 @@ impl From<i32> for FilterValue {
 impl From<u64> for FilterValue {
     fn from(v: u64) -> Self {
         FilterValue::UInt(v)
+    }
+}
+
+impl From<f64> for FilterValue {
+    fn from(v: f64) -> Self {
+        FilterValue::Float(v)
+    }
+}
+
+/// Exact: compare a `Float32` column with an `f32`, because `0.1f64` is not
+/// the value that the column stores for `0.1`.
+impl From<f32> for FilterValue {
+    fn from(v: f32) -> Self {
+        FilterValue::Float(v.into())
     }
 }
 
@@ -59,56 +88,47 @@ pub struct Filter {
     pub value: FilterValue,
 }
 
+/// Ordered comparisons accept integers and, on `Float32` and `Float64` columns,
+/// floating-point values. These follow IEEE 754: a stored NaN satisfies only
+/// `neq`, and the two zeros are equal. NaN is rejected as a filter value.
 impl Filter {
-    pub fn eq(column: &str, value: impl Into<FilterValue>) -> Self {
+    fn new(column: &str, op: FilterOp, value: impl Into<FilterValue>) -> Self {
         Self {
             column: column.to_string(),
-            op: FilterOp::Eq,
+            op,
             value: value.into(),
         }
+    }
+
+    pub fn eq(column: &str, value: impl Into<FilterValue>) -> Self {
+        Self::new(column, FilterOp::Eq, value)
     }
 
     pub fn neq(column: &str, value: impl Into<FilterValue>) -> Self {
-        Self {
-            column: column.to_string(),
-            op: FilterOp::NotEq,
-            value: value.into(),
-        }
+        Self::new(column, FilterOp::NotEq, value)
     }
 
-    pub fn gt(column: &str, value: i64) -> Self {
-        Self {
-            column: column.to_string(),
-            op: FilterOp::Gt,
-            value: value.into(),
-        }
+    pub fn gt(column: &str, value: impl Into<FilterValue>) -> Self {
+        Self::new(column, FilterOp::Gt, value)
     }
 
-    pub fn gte(column: &str, value: i64) -> Self {
-        Self {
-            column: column.to_string(),
-            op: FilterOp::GtEq,
-            value: value.into(),
-        }
+    pub fn gte(column: &str, value: impl Into<FilterValue>) -> Self {
+        Self::new(column, FilterOp::GtEq, value)
     }
 
-    pub fn lt(column: &str, value: i64) -> Self {
-        Self {
-            column: column.to_string(),
-            op: FilterOp::Lt,
-            value: value.into(),
-        }
+    pub fn lt(column: &str, value: impl Into<FilterValue>) -> Self {
+        Self::new(column, FilterOp::Lt, value)
     }
 
-    pub fn lte(column: &str, value: i64) -> Self {
-        Self {
-            column: column.to_string(),
-            op: FilterOp::LtEq,
-            value: value.into(),
-        }
+    pub fn lte(column: &str, value: impl Into<FilterValue>) -> Self {
+        Self::new(column, FilterOp::LtEq, value)
     }
 
-    pub fn between(column: &str, min: i64, max: i64) -> Vec<Self> {
+    pub fn between(
+        column: &str,
+        min: impl Into<FilterValue>,
+        max: impl Into<FilterValue>,
+    ) -> Vec<Self> {
         vec![Self::gte(column, min), Self::lte(column, max)]
     }
 

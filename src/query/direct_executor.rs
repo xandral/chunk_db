@@ -251,6 +251,18 @@ impl DirectExecutor {
         self.stats(filters, column).await?.max()
     }
 
+    pub async fn sum_f64(&self, filters: &[Filter], column: &str) -> Result<f64> {
+        Ok(self.stats(filters, column).await?.sum_f64())
+    }
+
+    pub async fn min_f64(&self, filters: &[Filter], column: &str) -> Result<Option<f64>> {
+        Ok(self.stats(filters, column).await?.min_f64())
+    }
+
+    pub async fn max_f64(&self, filters: &[Filter], column: &str) -> Result<Option<f64>> {
+        Ok(self.stats(filters, column).await?.max_f64())
+    }
+
     /// Retains the legacy empty result. Use min_opt to distinguish i64::MAX.
     pub async fn min(&self, filters: &[Filter], column: &str) -> Result<i64> {
         Ok(self.min_opt(filters, column).await?.unwrap_or(i64::MAX))
@@ -291,9 +303,11 @@ fn validate_filter(schema: &Schema, filter: &Filter) -> Result<()> {
 }
 
 fn compare(column: &arrow::array::ArrayRef, filter: &Filter) -> Result<BooleanArray> {
-    use arrow::array::{Int64Array, StringArray, TimestampMicrosecondArray, UInt64Array};
+    use arrow::array::{
+        AsArray, Int64Array, StringArray, TimestampMicrosecondArray, UInt64Array,
+    };
     use arrow::compute::kernels::cmp;
-    use arrow::datatypes::{DataType, TimeUnit};
+    use arrow::datatypes::{DataType, Float64Type, TimeUnit};
 
     macro_rules! numeric {
         ($column:expr, $scalar:expr) => {{
@@ -308,6 +322,25 @@ fn compare(column: &arrow::array::ArrayRef, filter: &Filter) -> Result<BooleanAr
                 FilterOp::LtEq => cmp::lt_eq(array, &scalar)?,
             }
         }};
+    }
+
+    if let (DataType::Float32 | DataType::Float64, Some(bound)) =
+        (column.data_type(), filter.value.as_float_bound())
+    {
+        // Arrow's kernels use a total order, where NaN exceeds every number
+        // and the zeros differ. Rust's operators follow IEEE 754.
+        let wide = arrow::compute::cast(column, &DataType::Float64)?;
+        return Ok(BooleanArray::from_unary(
+            wide.as_primitive::<Float64Type>(),
+            |v| match filter.op {
+                FilterOp::Eq => v == bound,
+                FilterOp::NotEq => v != bound,
+                FilterOp::Gt => v > bound,
+                FilterOp::GtEq => v >= bound,
+                FilterOp::Lt => v < bound,
+                FilterOp::LtEq => v <= bound,
+            },
+        ));
     }
 
     Ok(match (column.data_type(), &filter.value) {
@@ -484,54 +517,47 @@ fn should_read_row_group(
             continue;
         };
 
-        // Check if row group can be pruned based on statistics
-        match (&filter.value, &filter.op) {
-            (FilterValue::Int(val), op) => {
-                if let Statistics::Int64(s) = stats {
-                    if let (Some(&min), Some(&max)) = (s.min_opt(), s.max_opt()) {
-                        match op {
-                            FilterOp::Eq => {
-                                if *val < min || *val > max {
-                                    return false; // Skip this row group
-                                }
-                            }
-                            FilterOp::Gt => {
-                                if max <= *val {
-                                    return false;
-                                }
-                            }
-                            FilterOp::GtEq => {
-                                if max < *val {
-                                    return false;
-                                }
-                            }
-                            FilterOp::Lt => {
-                                if min >= *val {
-                                    return false;
-                                }
-                            }
-                            FilterOp::LtEq => {
-                                if min > *val {
-                                    return false;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+        let op = filter.op;
+        let keep = match (stats, &filter.value) {
+            (Statistics::Int64(s), FilterValue::Int(v)) => {
+                may_match(op, v, s.min_opt(), s.max_opt())
             }
-            (FilterValue::String(val), FilterOp::Eq) => {
-                if let Statistics::ByteArray(s) = stats {
-                    if let (Some(min), Some(max)) = (s.min_opt(), s.max_opt()) {
-                        if val.as_bytes() < min.data() || val.as_bytes() > max.data() {
-                            return false;
-                        }
-                    }
-                }
-            }
-            _ => {}
+            (Statistics::ByteArray(s), FilterValue::String(v)) => may_match(
+                op,
+                &v.as_bytes(),
+                s.min_opt().map(|v| v.data()).as_ref(),
+                s.max_opt().map(|v| v.data()).as_ref(),
+            ),
+            // Statistics skip NaN, and no pruning operator matches one.
+            (Statistics::Double(s), value) => value
+                .as_float_bound()
+                .map_or(true, |v| may_match(op, &v, s.min_opt(), s.max_opt())),
+            (Statistics::Float(s), value) => value.as_float_bound().map_or(true, |v| {
+                let wide = |v: Option<&f32>| v.map(|v| f64::from(*v));
+                may_match(op, &v, wide(s.min_opt()).as_ref(), wide(s.max_opt()).as_ref())
+            }),
+            _ => true,
+        };
+        if !keep {
+            return false;
         }
     }
 
     true // Read this row group
+}
+
+/// Whether a group with these limits may hold a value satisfying the filter.
+/// Without limits, or with incomparable ones, it may.
+fn may_match<T: PartialOrd>(op: FilterOp, bound: &T, min: Option<&T>, max: Option<&T>) -> bool {
+    let (Some(min), Some(max)) = (min, max) else {
+        return true;
+    };
+    !match op {
+        FilterOp::Eq => bound < min || bound > max,
+        FilterOp::Gt => max <= bound,
+        FilterOp::GtEq => max < bound,
+        FilterOp::Lt => min >= bound,
+        FilterOp::LtEq => min > bound,
+        FilterOp::NotEq => false,
+    }
 }

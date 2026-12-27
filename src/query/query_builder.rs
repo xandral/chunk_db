@@ -123,6 +123,7 @@ impl<'a> QueryBuilder<'a> {
         NumericStats::from_batches(&batches, column)
     }
 
+    /// Exact sum of an integer column. See [`Self::sum_f64`] for the others.
     pub async fn sum(self, column: &str) -> Result<i64> {
         self.stats(column).await?.sum()
     }
@@ -137,5 +138,23 @@ impl<'a> QueryBuilder<'a> {
 
     pub async fn max(self, column: &str) -> Result<Option<i64>> {
         self.stats(column).await?.max()
+    }
+
+    /// Sum of any numeric column, 0 without values. Rounding errors do not
+    /// accumulate with the number of rows. As in `avg`, `min_f64` and
+    /// `max_f64`, a NaN among the rows makes the result NaN: exclude it with
+    /// `Filter::lte(column, f64::INFINITY)`.
+    pub async fn sum_f64(self, column: &str) -> Result<f64> {
+        Ok(self.stats(column).await?.sum_f64())
+    }
+
+    /// Minimum of any numeric column, `None` without values.
+    pub async fn min_f64(self, column: &str) -> Result<Option<f64>> {
+        Ok(self.stats(column).await?.min_f64())
+    }
+
+    /// Maximum of any numeric column, `None` without values.
+    pub async fn max_f64(self, column: &str) -> Result<Option<f64>> {
+        Ok(self.stats(column).await?.max_f64())
     }
 }

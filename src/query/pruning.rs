@@ -239,6 +239,11 @@ pub(crate) fn prune_snapshot(
                 FilterValue::Bool(value) => {
                     hash_registries[*dim_idx].lookup_bucket_bool_at_level(*value, level)?
                 }
+                FilterValue::Float(_) => {
+                    return Err(crate::ChunkDbError::InvalidQuery(
+                        "a hash dimension cannot be compared with a floating-point value".into(),
+                    ))
+                }
             };
             bucket_by_level.insert(level, bucket);
         }
