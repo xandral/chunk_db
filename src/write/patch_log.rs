@@ -1,7 +1,7 @@
 use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use super::patch_wal::{PatchWal, WalRecord};
 
@@ -22,11 +22,15 @@ type ChunkKey = Vec<u8>;
 pub(crate) type PatchMap = HashMap<ChunkKey, Vec<PatchEntry>>;
 
 pub struct PatchLog {
-    patches: RwLock<HashMap<ChunkKey, Vec<PatchEntry>>>,
+    /// Held only to change or copy the map, never during disk I/O.
+    patches: RwLock<PatchMap>,
     /// Patch appends and explicit clears are synced before publication.
     /// File materialization retires patches in the catalog transaction.
     /// None selects a volatile log for tests and in-memory use.
-    /// Lock order is always `patches` then `wal`.
+    ///
+    /// Lock order is always `wal` then `patches`. The WAL stays locked from
+    /// an append to its publication in the map, so a rewrite cannot drop a
+    /// durable record that the map does not hold yet.
     wal: Option<Mutex<PatchWal>>,
 }
 
@@ -73,7 +77,7 @@ impl PatchLog {
         };
         let (wal, records) = PatchWal::open(path, create)?;
 
-        let mut map: HashMap<ChunkKey, Vec<PatchEntry>> = HashMap::new();
+        let mut map = PatchMap::new();
         for record in records {
             match record {
                 WalRecord::Patch { key, entry } => {
@@ -115,23 +119,30 @@ impl PatchLog {
     /// Rewrite the WAL from the live in-memory entries (drops superseded
     /// records). No-op for volatile logs.
     pub fn checkpoint(&self) -> crate::Result<()> {
-        let map = self.patches.read().unwrap();
-        if let Some(wal) = &self.wal {
-            let live = map
-                .iter()
-                .flat_map(|(key, entries)| entries.iter().map(move |e| (key.as_slice(), e)));
-            wal.lock().unwrap().rewrite(live)?;
+        match self.lock_wal() {
+            Some(mut wal) => self.rewrite(&mut wal),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    fn lock_wal(&self) -> Option<MutexGuard<'_, PatchWal>> {
+        self.wal.as_ref().map(|wal| wal.lock().unwrap())
+    }
+
+    fn rewrite(&self, wal: &mut PatchWal) -> crate::Result<()> {
+        // Batches share their buffers, so this copies no rows.
+        let map = self.patches.read().unwrap().clone();
+        let live = map
+            .iter()
+            .flat_map(|(key, entries)| entries.iter().map(move |e| (key.as_slice(), e)));
+        wal.rewrite(live)
     }
 
     /// Truncate the WAL when the in-memory log just became empty — the
     /// common lifecycle end (compaction or split cleared everything).
-    fn maybe_truncate(&self, map: &HashMap<ChunkKey, Vec<PatchEntry>>) -> crate::Result<()> {
-        if map.is_empty() {
-            if let Some(wal) = &self.wal {
-                wal.lock().unwrap().rewrite(std::iter::empty())?;
-            }
+    fn truncate_if_empty(&self, wal: &mut PatchWal) -> crate::Result<()> {
+        if self.patches.read().unwrap().is_empty() {
+            wal.rewrite(std::iter::empty())?;
         }
         Ok(())
     }
@@ -140,8 +151,8 @@ impl PatchLog {
         self.record_batch(tx_id, vec![(chunk_key.to_vec(), op)])
     }
 
-    /// The WAL and the in-memory map both publish the entire transaction
-    /// under one guard. No reader can acquire a prefix of a batch.
+    /// The transaction is one WAL frame and enters the map under one guard,
+    /// after the sync. Readers see all of it or, while it syncs, nothing.
     pub(crate) fn record_batch(
         &self,
         tx_id: u64,
@@ -150,12 +161,13 @@ impl PatchLog {
         if ops.is_empty() {
             return Ok(());
         }
-        let mut map = self.patches.write().unwrap();
-        if let Some(wal) = &self.wal {
-            wal.lock().unwrap().append_batch(tx_id, &ops)?;
+        let mut wal = self.lock_wal();
+        if let Some(wal) = &mut wal {
+            wal.append_batch(tx_id, &ops)?;
             #[cfg(test)]
             super::crash_tests::stop_at("wal_durable");
         }
+        let mut map = self.patches.write().unwrap();
         for (key, op) in ops {
             let entries = map.entry(key).or_default();
             let pos = entries.partition_point(|entry| entry.tx_id <= tx_id);
@@ -164,12 +176,10 @@ impl PatchLog {
         Ok(())
     }
 
-    /// The durable retirement point lives in the same catalog batch as
-    /// the versions. A checkpoint failure only leaves extra bytes to replay.
-    pub(crate) fn retire_materialized(&self, retired: &[(ChunkKey, u64)]) {
-        if retired.is_empty() {
-            return;
-        }
+    /// Forget changes that files now contain. The durable retirement point
+    /// lives in the same catalog batch as the versions, so the publication
+    /// only calls this to update the memory, together with its file index.
+    pub(crate) fn retire(&self, retired: &[(ChunkKey, u64)]) {
         let mut map = self.patches.write().unwrap();
         for (key, tx) in retired {
             if let Some(entries) = map.get_mut(key) {
@@ -179,12 +189,20 @@ impl PatchLog {
                 }
             }
         }
-        if let Err(error) = self.maybe_truncate(&map) {
-            tracing::warn!(%error, "WAL checkpoint deferred after publishing files");
+    }
+
+    /// Reclaim the WAL after a publication. A failure only leaves extra bytes
+    /// to replay: recovery skips what the catalog has already retired.
+    pub(crate) fn trim(&self) {
+        if let Some(mut wal) = self.lock_wal() {
+            if let Err(error) = self.truncate_if_empty(&mut wal) {
+                tracing::warn!(%error, "WAL checkpoint deferred after publishing files");
+            }
         }
     }
 
-    pub(crate) fn snapshot(&self, table: &str, tx: u64) -> PatchMap {
+    /// Every pending change of one table.
+    pub(crate) fn snapshot(&self, table: &str) -> PatchMap {
         let prefix = format!("patch:{table}:");
         let hot = crate::api::database::hot_buffer_key(table);
         self.patches
@@ -192,10 +210,7 @@ impl PatchLog {
             .unwrap()
             .iter()
             .filter(|(k, _)| table_key(k, prefix.as_bytes(), &hot))
-            .filter_map(|(k, entries)| {
-                let end = entries.partition_point(|e| e.tx_id <= tx);
-                (end > 0).then(|| (k.clone(), entries[..end].to_vec()))
-            })
+            .map(|(k, entries)| (k.clone(), entries.clone()))
             .collect()
     }
 
@@ -279,29 +294,31 @@ impl PatchLog {
 
     /// Remove and return the patches only after the clear is durable.
     pub fn drain(&self, chunk_key: &[u8]) -> crate::Result<Vec<PatchEntry>> {
-        let mut map = self.patches.write().unwrap();
-        if !map.contains_key(chunk_key) {
+        let mut wal = self.lock_wal();
+        if !self.has_patches(chunk_key) {
             return Ok(vec![]);
         }
-        if let Some(wal) = &self.wal {
-            wal.lock().unwrap().append_clear(chunk_key)?;
+        if let Some(wal) = &mut wal {
+            wal.append_clear(chunk_key)?;
         }
-        let entries = map.remove(chunk_key).unwrap();
-        self.maybe_truncate(&map)?;
-        Ok(entries)
+        let removed = self.patches.write().unwrap().remove(chunk_key);
+        if let Some(wal) = &mut wal {
+            self.truncate_if_empty(wal)?;
+        }
+        Ok(removed.unwrap_or_default())
     }
 
     pub fn clear_patches_up_to(&self, chunk_key: &[u8], max_tx: u64) -> crate::Result<()> {
-        let mut map = self.patches.write().unwrap();
-        if let Some(entries) = map.get_mut(chunk_key) {
-            if let Some(wal) = &self.wal {
-                wal.lock().unwrap().append_clear_up_to(chunk_key, max_tx)?;
-            }
-            entries.retain(|e| e.tx_id > max_tx);
-            if entries.is_empty() {
-                map.remove(chunk_key);
-            }
-            self.maybe_truncate(&map)?;
+        let mut wal = self.lock_wal();
+        if !self.has_patches(chunk_key) {
+            return Ok(());
+        }
+        if let Some(wal) = &mut wal {
+            wal.append_clear_up_to(chunk_key, max_tx)?;
+        }
+        self.retire(&[(chunk_key.to_vec(), max_tx)]);
+        if let Some(wal) = &mut wal {
+            self.truncate_if_empty(wal)?;
         }
         Ok(())
     }

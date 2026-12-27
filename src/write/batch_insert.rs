@@ -82,7 +82,7 @@ impl ChunkGrouper {
 
 /// Batch inserter for a table
 pub struct BatchInserter {
-    config: TableConfig,
+    config: Arc<TableConfig>,
     catalog: Arc<VersionCatalog>,
     column_mapper: ColumnGroupMapper,
     base_path: PathBuf,
@@ -96,33 +96,11 @@ pub struct BatchInserter {
 }
 
 impl BatchInserter {
-    pub fn new(
-        config: TableConfig,
+    /// All inserters of a table must share its `write_lock`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        config: Arc<TableConfig>,
         catalog: Arc<VersionCatalog>,
-        catalog_db: Arc<sled::Db>,
-        level_map: Arc<LevelMap>,
-        dimension_map: Arc<DimensionMap>,
-        patch_log: Arc<PatchLog>,
-        chunk_cache: Arc<ChunkCache>,
-        compaction_lock: Arc<CompactionLock>,
-    ) -> Self {
-        Self::new_with_write_lock(
-            config,
-            catalog,
-            catalog_db,
-            level_map,
-            dimension_map,
-            patch_log,
-            chunk_cache,
-            compaction_lock,
-            Arc::new(Mutex::new(())),
-        )
-    }
-
-    pub(crate) fn new_with_write_lock(
-        config: TableConfig,
-        catalog: Arc<VersionCatalog>,
-        _catalog_db: Arc<sled::Db>,
         level_map: Arc<LevelMap>,
         dimension_map: Arc<DimensionMap>,
         patch_log: Arc<PatchLog>,
@@ -332,8 +310,7 @@ impl BatchInserter {
             self.update_range_stats(batch)?;
         }
         self.catalog
-            .publish_insert(table, &versions, retired, row_id_floor)?;
-        self.patch_log.retire_materialized(retired);
+            .publish_insert(table, &versions, &self.patch_log, retired, row_id_floor)?;
         for (coord, _) in &versions {
             self.chunk_cache
                 .invalidate(&RowKey::from(coord).cache_key(table));
@@ -676,7 +653,7 @@ impl BatchInserter {
             let file = std::fs::File::open(&path)?;
             let mut key = b"ids:".to_vec();
             key.extend_from_slice(&RowKey::from(&coord).cache_key(table));
-            let stored = if let Some(batch) = self.chunk_cache.get(&key, version) {
+            let stored = if let Some(batch) = self.chunk_cache.get(&key, &[version]) {
                 batch
             } else {
                 let batches = id_reader(file)?.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -684,7 +661,7 @@ impl BatchInserter {
                     continue;
                 };
                 let batch = arrow::compute::concat_batches(&first.schema(), &batches)?;
-                self.chunk_cache.put(key, batch.clone(), version);
+                self.chunk_cache.put(key, vec![version], batch.clone());
                 batch
             };
             for &id in batch_ids(&stored)? {

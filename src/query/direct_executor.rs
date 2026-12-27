@@ -19,38 +19,37 @@ use crate::write::patch_log::PatchMap;
 use crate::write::{apply_patches, PatchLog, PatchOp};
 use crate::{ChunkDbError, Result};
 
+/// Reads one table as of the instant when the executor was created. Later
+/// writes and GC neither change its rows nor wait for it.
 pub struct DirectExecutor {
     config: Arc<TableConfig>,
-    // Keep the database lock and the version pins alive until the last read.
+    // Keep the database lock alive until the last read.
     _catalog: Arc<VersionCatalog>,
-    chunks: Result<Arc<[ChunkInfo]>>,
+    /// Holding this list also keeps its files on disk.
+    chunks: Arc<[ChunkInfo]>,
     patches: PatchMap,
     hash_registries: Arc<Vec<HashRegistry>>,
     column_mapper: Arc<ColumnGroupMapper>,
     base_path: PathBuf,
     schema: Arc<Schema>,
     chunk_cache: Arc<ChunkCache>,
-    snapshot_tx_id: u64,
 }
 
 impl DirectExecutor {
-    /// ChunkDb holds the table writer lock for this entire capture. The
-    /// low-level constructor retains its infallible signature and reports
-    /// catalog errors when executing the query.
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         config: Arc<TableConfig>,
         catalog: Arc<VersionCatalog>,
+        patch_log: &PatchLog,
         hash_registries: Arc<Vec<HashRegistry>>,
         column_mapper: Arc<ColumnGroupMapper>,
         base_path: PathBuf,
-        patch_log: Arc<PatchLog>,
         chunk_cache: Arc<ChunkCache>,
-        snapshot_tx_id: u64,
-    ) -> Self {
-        let schema = config.arrow_schema();
-        let chunks = catalog.pin_chunks(&config.name);
-        let patches = patch_log.snapshot(&config.name, snapshot_tx_id);
-        Self {
+    ) -> Result<Self> {
+        let (chunks, patches) =
+            catalog.capture(&config.name, || patch_log.snapshot(&config.name))?;
+        Ok(Self {
+            schema: config.arrow_schema(),
             config,
             _catalog: catalog,
             chunks,
@@ -58,10 +57,8 @@ impl DirectExecutor {
             hash_registries,
             column_mapper,
             base_path,
-            schema,
             chunk_cache,
-            snapshot_tx_id,
-        }
+        })
     }
 
     pub async fn execute(
@@ -103,13 +100,9 @@ impl DirectExecutor {
                     .collect::<std::result::Result<Vec<_>, _>>()
             })
             .transpose()?;
-        let chunks = self
-            .chunks
-            .as_ref()
-            .map_err(|error| ChunkDbError::Serialization(error.to_string()))?;
         let pruned = prune_snapshot(
             &self.config,
-            chunks,
+            &self.chunks,
             &self.hash_registries,
             &self.column_mapper,
             &mandatory,
@@ -174,12 +167,15 @@ impl DirectExecutor {
     ) -> Result<RecordBatch> {
         let pk = patch_key(&self.config.name, row_key.level, row_key.row_bucket);
         let patches = self.patches.get(&pk).map_or(&[][..], Vec::as_slice);
-        // Full unfiltered cells are reusable only at the identical snapshot.
-        // A later catalog version may already have retired the old deltas.
-        let cache_key = (projection.is_none() && !patches.is_empty())
-            .then(|| row_key.cache_key(&self.config.name));
-        if let Some(key) = &cache_key {
-            if let Some(batch) = self.chunk_cache.get(key, self.snapshot_tx_id) {
+        // A full patched cell can serve every query on the same files with the
+        // same changes. Changes are only appended, or retired with new files.
+        let cached = (projection.is_none() && !patches.is_empty()).then(|| {
+            let mut source: Vec<u64> = chunks.iter().map(|chunk| chunk.version).collect();
+            source.extend(patches.iter().map(|patch| patch.tx_id));
+            (row_key.cache_key(&self.config.name), source)
+        });
+        if let Some((key, source)) = &cached {
+            if let Some(batch) = self.chunk_cache.get(key, source) {
                 return Ok(batch);
             }
         }
@@ -215,9 +211,8 @@ impl DirectExecutor {
         if !patches.is_empty() {
             let projected = project_patches_to_schema(patches, &batch.schema())?;
             batch = apply_patches(batch, &projected)?;
-            if let Some(key) = cache_key {
-                self.chunk_cache
-                    .put(key, batch.clone(), self.snapshot_tx_id);
+            if let Some((key, source)) = cached {
+                self.chunk_cache.put(key, source, batch.clone());
             }
         }
         Ok(batch)

@@ -216,8 +216,7 @@ impl<'a> Compactor<'a> {
         // before retiring changes, including across vertical column groups.
         if !versions.is_empty() {
             self.catalog
-                .publish_chunks(table_name, &versions, &retired)?;
-            self.patch_log.retire_materialized(&retired);
+                .publish_chunks(table_name, &versions, self.patch_log, &retired)?;
             self.chunk_cache.clear();
         }
 

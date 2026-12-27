@@ -4,12 +4,13 @@ use sled::Db;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use crate::catalog::range_stats::RangeDimensionStats;
 use crate::config::table_config::TableConfig;
 use crate::partitioning::DimensionMapSnapshot;
 use crate::storage::chunk_coord::{CellCoordinate, ChunkCoordinate};
+use crate::write::PatchLog;
 use crate::Result;
 
 const NEXT_ROW_ID: &str = "__next_row_id__";
@@ -24,7 +25,8 @@ pub struct VersionCatalog {
     recovery_required: AtomicBool,
     /// Serialize allocation and persistence across writers on different tables.
     allocation: Mutex<()>,
-    /// Readers keep old file versions alive, even across a zero-age GC.
+    /// Every file list still held by a reader, or by the index as current.
+    /// It keeps old file versions alive, even across a zero-age GC.
     pins: Mutex<HashMap<String, Vec<Weak<[ChunkInfo]>>>>,
     /// Global transaction counter
     next_txn_id: AtomicU64,
@@ -33,7 +35,21 @@ pub struct VersionCatalog {
     /// In-memory coordinate index per table, loaded lazily from sled and kept
     /// in sync by every version update. Serves all_chunks() without the
     /// per-query O(n) sled scan.
-    chunk_index: RwLock<HashMap<String, HashMap<ChunkCoordinate, u64>>>,
+    ///
+    /// This lock is also the visibility boundary for readers. A publication
+    /// replaces files and retires the patches they contain under one write
+    /// guard; `capture` takes both under one read guard. No guard is held
+    /// during disk I/O, except to load a table for the first time.
+    chunk_index: RwLock<HashMap<String, TableIndex>>,
+}
+
+/// Live files of one table.
+#[derive(Debug, Default)]
+struct TableIndex {
+    versions: HashMap<ChunkCoordinate, u64>,
+    /// The same files as a list that readers share. The first reader after
+    /// each publication builds it.
+    view: OnceLock<Arc<[ChunkInfo]>>,
 }
 
 /// Coordinate encoding written before local hash/range levels existed. It is
@@ -187,7 +203,8 @@ impl VersionCatalog {
         coord: &ChunkCoordinate,
         version: u64,
     ) -> Result<()> {
-        self.publish_chunks(table_name, &[(coord.clone(), version)], &[])
+        let version = [(coord.clone(), version)];
+        self.commit_grid_change(table_name, &[], &version, None, None, Default::default(), || ())
     }
 
     /// Install all physical groups and their WAL retirement points in one
@@ -196,9 +213,10 @@ impl VersionCatalog {
         &self,
         table_name: &str,
         versions: &[(ChunkCoordinate, u64)],
+        patch_log: &PatchLog,
         retired: &[(Vec<u8>, u64)],
     ) -> Result<()> {
-        self.publish_insert(table_name, versions, retired, None)
+        self.publish_insert(table_name, versions, patch_log, retired, None)
     }
 
     /// A direct insert or flush that introduces explicit Snowflake IDs must
@@ -207,6 +225,7 @@ impl VersionCatalog {
         &self,
         table_name: &str,
         versions: &[(ChunkCoordinate, u64)],
+        patch_log: &PatchLog,
         retired: &[(Vec<u8>, u64)],
         row_id_floor: Option<u64>,
     ) -> Result<()> {
@@ -214,14 +233,20 @@ impl VersionCatalog {
         for (key, tx) in retired {
             batch.insert(materialized_key(key), &tx.to_be_bytes());
         }
-        let _guard = row_id_floor.map(|_| self.allocation.lock().unwrap());
+        let guard = row_id_floor.map(|_| self.allocation.lock().unwrap());
         let next = row_id_floor.map(|floor| self.next_row_id.load(Ordering::SeqCst).max(floor));
         if let Some(next) = next {
             batch.insert(NEXT_ROW_ID, &next.to_be_bytes());
         }
-        self.commit_grid_change(table_name, &[], versions, None, None, batch)?;
+        self.commit_grid_change(table_name, &[], versions, None, None, batch, || {
+            patch_log.retire(retired)
+        })?;
         if let Some(next) = next {
             self.next_row_id.store(next, Ordering::SeqCst);
+        }
+        drop(guard);
+        if !retired.is_empty() {
+            patch_log.trim();
         }
         Ok(())
     }
@@ -235,11 +260,9 @@ impl VersionCatalog {
 
     /// Load a table's coordinates from sled into the in-memory index (once).
     ///
-    /// The write lock is held across the whole sled scan: update_version /
-    /// commit_split write sled first and take this same lock second, so a
-    /// version update landing mid-scan blocks here and is then re-applied on
-    /// the freshly loaded entry — no update can fall between the scan and the
-    /// conditional in-memory maintenance.
+    /// Every commit loads the index before it writes to sled. A reader that
+    /// arrives during the commit thus finds the old files in memory, instead
+    /// of the new ones in sled next to the patches they already contain.
     fn ensure_index_loaded(&self, table_name: &str) -> Result<()> {
         self.ensure_ready()?;
         {
@@ -254,7 +277,7 @@ impl VersionCatalog {
             return Ok(()); // another thread loaded it while we waited
         }
 
-        let mut table_index: HashMap<ChunkCoordinate, u64> = HashMap::new();
+        let mut versions: HashMap<ChunkCoordinate, u64> = HashMap::new();
         let prefix = format!("__chunk__{}__", table_name);
         // Old catalog keys join table and binary coordinate with "__".
         // A registered table with a longer name can share this exact prefix.
@@ -282,14 +305,48 @@ impl VersionCatalog {
                 ))
             })?;
             let version = decode_version(&value)?;
-            table_index
+            versions
                 .entry(coord)
                 .and_modify(|existing| *existing = (*existing).max(version))
                 .or_insert(version);
         }
 
+        let table_index = TableIndex {
+            versions,
+            view: OnceLock::new(),
+        };
         index.insert(table_name.to_string(), table_index);
         Ok(())
+    }
+
+    /// The files of a table and whatever `pending` reads, both as of one
+    /// instant between two publications. Holding the list pins its files.
+    pub(crate) fn capture<P>(
+        &self,
+        table_name: &str,
+        pending: impl FnOnce() -> P,
+    ) -> Result<(Arc<[ChunkInfo]>, P)> {
+        self.ensure_index_loaded(table_name)?;
+        let index = self.chunk_index.read().unwrap();
+        let files = &index[table_name];
+        let view = files.view.get_or_init(|| {
+            let view: Arc<[ChunkInfo]> = files
+                .versions
+                .iter()
+                .map(|(coord, &version)| ChunkInfo {
+                    coord: coord.clone(),
+                    version,
+                })
+                .collect();
+            // Register it before any reader can outlive the publication that
+            // replaces these files. GC reads the pins afterwards.
+            let mut pins = self.pins.lock().unwrap();
+            let lists = pins.entry(table_name.to_owned()).or_default();
+            lists.retain(|list| list.strong_count() > 0);
+            lists.push(Arc::downgrade(&view));
+            view
+        });
+        Ok((view.clone(), pending()))
     }
 
     /// List all chunk coordinates with their latest versions for a specific table.
@@ -299,25 +356,12 @@ impl VersionCatalog {
         let index = self.chunk_index.read().unwrap();
         Ok(index
             .get(table_name)
-            .map(|m| m.iter().map(|(c, &v)| (c.clone(), v)).collect())
+            .map(|files| files.versions.iter().map(|(c, &v)| (c.clone(), v)).collect())
             .unwrap_or_default())
     }
 
-    /// Called with the table writer lock held, like GC. The weak registry
-    /// does not prolong a snapshot after the last executor is dropped.
-    pub(crate) fn pin_chunks(&self, table: &str) -> Result<Arc<[ChunkInfo]>> {
-        let chunks: Arc<[ChunkInfo]> = self
-            .all_chunks(table)?
-            .into_iter()
-            .map(|(coord, version)| ChunkInfo { coord, version })
-            .collect();
-        let mut pins = self.pins.lock().unwrap();
-        let readers = pins.entry(table.to_owned()).or_default();
-        readers.retain(|reader| reader.strong_count() > 0);
-        readers.push(Arc::downgrade(&chunks));
-        Ok(chunks)
-    }
-
+    /// Called with the table writer lock held, by GC. The weak registry does
+    /// not prolong a snapshot after the last executor is dropped.
     pub(crate) fn pinned_chunks(&self, table: &str) -> Vec<Arc<[ChunkInfo]>> {
         let mut pins = self.pins.lock().unwrap();
         let readers = pins.entry(table.to_owned()).or_default();
@@ -338,8 +382,10 @@ impl VersionCatalog {
         let index = self.chunk_index.read().unwrap();
         Ok(index
             .get(table_name)
-            .map(|m| {
-                m.iter()
+            .map(|files| {
+                files
+                    .versions
+                    .iter()
                     .filter(|(c, _)| c.level == level && c.row_bucket == row_bucket)
                     .map(|(c, &v)| (c.clone(), v))
                     .collect()
@@ -357,8 +403,10 @@ impl VersionCatalog {
         let index = self.chunk_index.read().unwrap();
         Ok(index
             .get(table_name)
-            .map(|m| {
-                m.iter()
+            .map(|files| {
+                files
+                    .versions
+                    .iter()
                     .filter(|(coord, _)| coord.cell() == *cell)
                     .map(|(coord, &version)| (coord.clone(), version))
                     .collect()
@@ -385,6 +433,7 @@ impl VersionCatalog {
             Some(level_map_snapshot),
             None,
             sled::Batch::default(),
+            || (),
         )
     }
 
@@ -406,6 +455,7 @@ impl VersionCatalog {
             Some(level_map_snapshot),
             Some(dimension_map_snapshot),
             sled::Batch::default(),
+            || (),
         )
     }
 
@@ -425,6 +475,7 @@ impl VersionCatalog {
             None,
             Some(dimension_map_snapshot),
             sled::Batch::default(),
+            || (),
         )
     }
 
@@ -444,9 +495,12 @@ impl VersionCatalog {
             None,
             Some(dimension_map_snapshot),
             sled::Batch::default(),
+            || (),
         )
     }
 
+    /// `retire` runs at the instant when readers start to see the new files.
+    #[allow(clippy::too_many_arguments)]
     fn commit_grid_change(
         &self,
         table_name: &str,
@@ -455,7 +509,9 @@ impl VersionCatalog {
         level_map_snapshot: Option<&[(u16, u64)]>,
         dimension_map_snapshot: Option<&DimensionMapSnapshot>,
         mut batch: sled::Batch,
+        retire: impl FnOnce(),
     ) -> Result<()> {
+        self.ensure_index_loaded(table_name)?;
         for parent in parents {
             batch.remove(self.coord_to_key(table_name, parent)?);
             if let Some(legacy_key) = self.legacy_coord_to_key(table_name, parent)? {
@@ -492,14 +548,15 @@ impl VersionCatalog {
         crate::write::crash_tests::stop_at("catalog_durable");
 
         let mut index = self.chunk_index.write().unwrap();
-        if let Some(table_index) = index.get_mut(table_name) {
-            for parent in parents {
-                table_index.remove(parent);
-            }
-            for (child, version) in children {
-                table_index.insert(child.clone(), *version);
-            }
+        let files = index.get_mut(table_name).expect("loaded above");
+        files.view.take();
+        for parent in parents {
+            files.versions.remove(parent);
         }
+        for (child, version) in children {
+            files.versions.insert(child.clone(), *version);
+        }
+        retire();
         Ok(())
     }
 

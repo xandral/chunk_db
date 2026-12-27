@@ -14,18 +14,22 @@ use crate::write::{AutoCompactionConfig, CompactionHandle};
 use crate::write::{BatchInserter, PatchLog, StreamConfig, StreamInserter};
 use crate::{ChunkDbError, Result};
 
+/// Limits of the decoded rows kept in memory for all tables together.
+const CACHE_ENTRIES: usize = 1024;
+const CACHE_BYTES: usize = 64 << 20;
+
 /// Per-table state (read-only after creation)
 struct TableState {
-    config: TableConfig,
+    config: Arc<TableConfig>,
     chunks_id: DirectoryId,
-    hash_registries: Vec<HashRegistry>,
-    column_mapper: ColumnGroupMapper,
+    hash_registries: Arc<Vec<HashRegistry>>,
+    column_mapper: Arc<ColumnGroupMapper>,
     /// Adaptive row grid refinement map (empty = pure level-0 fixed grid)
     level_map: Arc<LevelMap>,
     /// Local hash/range refinement tree layered inside each row leaf.
     dimension_map: Arc<DimensionMap>,
-    /// Serializes table writes, snapshot capture and garbage collection.
-    /// Queries release this guard before reading the pinned files.
+    /// Serializes table writes and garbage collection. Queries never take it:
+    /// see `VersionCatalog::capture`.
     write_lock: Arc<Mutex<()>>,
 }
 
@@ -117,10 +121,10 @@ fn build_table_state(
     )?);
 
     Ok(TableState {
-        config,
+        config: Arc::new(config),
         chunks_id,
-        hash_registries,
-        column_mapper,
+        hash_registries: Arc::new(hash_registries),
+        column_mapper: Arc::new(column_mapper),
         level_map,
         dimension_map,
         write_lock: Arc::new(Mutex::new(())),
@@ -172,7 +176,7 @@ impl ChunkDb {
         if let Some(newest) = patch_log.newest_tx() {
             version_catalog.observe_transactions(newest)?;
         }
-        let chunk_cache = Arc::new(ChunkCache::new(1024));
+        let chunk_cache = Arc::new(ChunkCache::new(CACHE_ENTRIES, CACHE_BYTES));
 
         let db = Self {
             base_path,
@@ -212,7 +216,7 @@ impl ChunkDb {
         config.validate()?;
         let table_name = config.name.clone();
         if let Some(current) = self.tables.get(&table_name) {
-            if current.config == config {
+            if *current.config == config {
                 return Ok(());
             }
             return Err(ChunkDbError::Config(format!(
@@ -254,10 +258,9 @@ impl ChunkDb {
     }
 
     fn build_inserter(&self, table_state: &TableState) -> BatchInserter {
-        BatchInserter::new_with_write_lock(
+        BatchInserter::new(
             table_state.config.clone(),
             self.version_catalog.clone(),
-            self.catalog_db.clone(),
             table_state.level_map.clone(),
             table_state.dimension_map.clone(),
             self.patch_log.clone(),
@@ -290,32 +293,22 @@ impl ChunkDb {
         inserter.flush_hot()
     }
 
-    /// Create a direct executor for a table (internal use)
-    ///
-    /// PERF: Clones config, hash_registries, and column_mapper on every query.
-    /// These are read-only after table creation — could be stored as Arc in TableState
-    /// to avoid the clone overhead.
+    /// Capture the current state of a table for one or more reads. It does not
+    /// wait for writers, and it sees every write that has already returned.
     pub fn create_executor(&self, table_name: &str) -> Result<DirectExecutor> {
         let table_state = self.tables.get(table_name).ok_or_else(|| {
             crate::ChunkDbError::Config(format!("Table '{}' not found", table_name))
         })?;
 
-        // Capture the catalog and the entire patch set at a single boundary.
-        // The guard is released before any asynchronous Parquet reads.
-        let _guard = table_state.write_lock.lock().unwrap();
-        self.version_catalog.ensure_ready()?;
-        let snapshot_tx_id = self.version_catalog.current_transaction_id();
-
-        Ok(DirectExecutor::new(
-            Arc::new(table_state.config.clone()),
+        DirectExecutor::new(
+            table_state.config.clone(),
             self.version_catalog.clone(),
-            Arc::new(table_state.hash_registries.clone()),
-            Arc::new(table_state.column_mapper.clone()),
+            &self.patch_log,
+            table_state.hash_registries.clone(),
+            table_state.column_mapper.clone(),
             self.base_path.clone(),
-            self.patch_log.clone(),
             self.chunk_cache.clone(),
-            snapshot_tx_id,
-        ))
+        )
     }
 
     /// Start a query with column selection

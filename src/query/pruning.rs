@@ -109,7 +109,7 @@ pub(crate) fn prune_snapshot(
     projection: Option<&[usize]>,
     schema: &arrow::datatypes::Schema,
 ) -> Result<Vec<ChunkInfo>> {
-    let mut candidates = chunks.to_vec();
+    let mut candidates: Vec<&ChunkInfo> = chunks.iter().collect();
     let extractor = PredicateExtractor::new(config);
 
     // 2. Row bucket pruning (implicit range dimension based on primary key)
@@ -274,5 +274,5 @@ pub(crate) fn prune_snapshot(
     candidates.retain(|chunk| required_groups.contains(&chunk.coord.col_group));
 
     // A snapshot already contains exactly one version per coordinate.
-    Ok(candidates)
+    Ok(candidates.into_iter().cloned().collect())
 }

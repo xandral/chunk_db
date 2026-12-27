@@ -1,5 +1,6 @@
 //! Deterministic interruption points compiled only into the library test binary.
-//! Each child owns a new directory and exits without running destructors.
+//! A child process exits there without running destructors, or another thread
+//! reads the database while the writer is stopped.
 use std::cell::RefCell;
 use std::process::{self, Command};
 use std::sync::Arc;
@@ -12,14 +13,22 @@ const CHILD: &str = "CHUNKDB_CRASH_TEST_SCENARIO";
 const EXIT: i32 = 73;
 const TABLE: &str = "ledger";
 
+type Probe = Box<dyn Fn(&str)>;
+
 thread_local! {
     static STOP: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn stop_at(phase: &str) {
     if STOP.with(|stop| stop.borrow().as_deref() == Some(phase)) {
         process::exit(EXIT);
     }
+    PROBE.with(|probe| {
+        if let Some(probe) = &*probe.borrow() {
+            probe(phase);
+        }
+    });
 }
 
 fn batch(values: &[(i64, i64)]) -> RecordBatch {
@@ -48,22 +57,21 @@ const EXTRA: &[(i64, i64)] = &[(4, 40), (6, 60)];
 /// One call that touches a materialized row and a buffered one.
 const AMEND: &[(i64, i64)] = &[(0, 5), (4, 41)];
 
-fn worker(op: &str, phase: &str) -> ! {
-    std::fs::create_dir("fresh").unwrap();
-    let mut db = ChunkDb::open("fresh").unwrap();
-    db.create_table(
-        TableBuilder::new(TABLE, "fresh")
-            .add_column("id", "Int64", false)
-            .add_column("v", "Int64", false)
-            .chunk_rows(2)
-            .with_primary_key_as_row_id("id")
-            .add_column_group(vec!["id"])
-            .add_column_group(vec!["v"])
-            .build(),
-    )
-    .unwrap();
+/// The state on which `run` performs its write.
+fn prepare(path: &str, op: &str, max_cell_rows: Option<u64>) -> ChunkDb {
+    let mut db = ChunkDb::open(path).unwrap();
+    let mut table = TableBuilder::new(TABLE, path)
+        .add_column("id", "Int64", false)
+        .add_column("v", "Int64", false)
+        .chunk_rows(2)
+        .with_primary_key_as_row_id("id")
+        .add_column_group(vec!["id"])
+        .add_column_group(vec!["v"]);
+    if let Some(rows) = max_cell_rows {
+        table = table.chunk_rows(1 << 20).max_cell_rows(rows);
+    }
+    db.create_table(table.build()).unwrap();
     db.insert(TABLE, &batch(BASE)).unwrap();
-    assert_eq!(db.live_chunk_files(TABLE).unwrap().len(), 4);
     match op {
         "compact" => {
             db.update_rows(TABLE, &batch(TRANSFER)).unwrap();
@@ -79,31 +87,57 @@ fn worker(op: &str, phase: &str) -> ! {
         }
         _ => {}
     }
-    STOP.with(|stop| *stop.borrow_mut() = Some(phase.into()));
+    db
+}
+
+fn run(db: &ChunkDb, op: &str) {
     match op {
-        "update" => {
-            db.update_rows(TABLE, &batch(TRANSFER)).unwrap();
-        }
-        "amend" => {
-            db.update_rows(TABLE, &batch(AMEND)).unwrap();
-        }
-        "delete" => {
-            db.delete_rows(TABLE, &[key(1), key(3)]).unwrap();
-        }
-        "retract" => {
-            db.delete_rows(TABLE, &[key(1), key(6)]).unwrap();
-        }
-        "compact" => {
-            db.compact(TABLE).unwrap();
-        }
-        "flush" | "flush_amended" => {
-            db.flush_hot_buffer(TABLE).unwrap();
-        }
-        "insert" => {
-            db.insert(TABLE, &batch(EXTRA)).unwrap();
-        }
+        "update" => drop(db.update_rows(TABLE, &batch(TRANSFER)).unwrap()),
+        "amend" => drop(db.update_rows(TABLE, &batch(AMEND)).unwrap()),
+        "delete" => drop(db.delete_rows(TABLE, &[key(1), key(3)]).unwrap()),
+        "retract" => drop(db.delete_rows(TABLE, &[key(1), key(6)]).unwrap()),
+        "compact" => drop(db.compact(TABLE).unwrap()),
+        "flush" | "flush_amended" => drop(db.flush_hot_buffer(TABLE).unwrap()),
+        "insert" => drop(db.insert(TABLE, &batch(EXTRA)).unwrap()),
+        "buffer" => drop(db.insert_buffered(TABLE, &batch(EXTRA)).unwrap()),
         _ => unreachable!(),
     }
+}
+
+/// The rows after `op`, or before it when it did not commit.
+fn rows_after(op: &str, committed: bool) -> Vec<(i64, i64)> {
+    let mut expected = BASE.to_vec();
+    match op {
+        "update" if committed => {
+            expected[0] = TRANSFER[0];
+            expected[2] = TRANSFER[1];
+        }
+        "delete" if committed => expected.retain(|r| r.0 % 2 == 0),
+        "compact" => expected = TRANSFER.to_vec(),
+        "flush" => expected.extend_from_slice(EXTRA),
+        "amend" | "retract" => {
+            expected.extend_from_slice(EXTRA);
+            if committed && op == "amend" {
+                expected[0] = AMEND[0];
+                expected[4] = AMEND[1];
+            } else if committed {
+                expected.retain(|r| r.0 != 1 && r.0 != 6);
+            }
+        }
+        "flush_amended" => {
+            expected = vec![AMEND[0], BASE[2], BASE[3], AMEND[1]];
+        }
+        "insert" | "buffer" if committed => expected.extend_from_slice(EXTRA),
+        _ => {}
+    }
+    expected
+}
+
+fn worker(op: &str, phase: &str) -> ! {
+    std::fs::create_dir("fresh").unwrap();
+    let db = prepare("fresh", op, None);
+    STOP.with(|stop| *stop.borrow_mut() = Some(phase.into()));
+    run(&db, op);
     stop_at("ack");
     db.collect_garbage(TABLE, std::time::Duration::ZERO)
         .unwrap();
@@ -111,9 +145,9 @@ fn worker(op: &str, phase: &str) -> ! {
     panic!("interruption at {op}/{phase} was not reached");
 }
 
-fn verify(db: &ChunkDb, expected: &[(i64, i64)]) {
+fn rows(db: &ChunkDb) -> Vec<(i64, i64)> {
     let batches = block_on(db.select_all(TABLE).execute()).unwrap();
-    let mut actual = Vec::new();
+    let mut rows = Vec::new();
     for b in batches {
         let col = |name| {
             b.column_by_name(name)
@@ -122,10 +156,14 @@ fn verify(db: &ChunkDb, expected: &[(i64, i64)]) {
                 .downcast_ref::<Int64Array>()
                 .unwrap()
         };
-        actual.extend((0..b.num_rows()).map(|i| (col("id").value(i), col("v").value(i))));
+        rows.extend((0..b.num_rows()).map(|i| (col("id").value(i), col("v").value(i))));
     }
-    actual.sort_unstable();
-    assert_eq!(actual, expected);
+    rows.sort_unstable();
+    rows
+}
+
+fn verify(db: &ChunkDb, expected: &[(i64, i64)]) {
+    assert_eq!(rows(db), expected);
     for column in ["id", "v"] {
         let projection = block_on(db.select(&[column]).from(TABLE).execute()).unwrap();
         assert_eq!(
@@ -174,31 +212,8 @@ fn interrupted_writes_publish_whole_batches() {
             assert_eq!(output.status.code(), Some(EXIT), "{scenario}: {output:?}");
             let path = dir.path().join("fresh");
             let path = path.to_str().unwrap();
-            let mut expected = BASE.to_vec();
             let committed = !matches!(phase, "first_file" | "before_catalog" | "wal_header");
-            match op {
-                "update" if committed => {
-                    expected[0] = TRANSFER[0];
-                    expected[2] = TRANSFER[1];
-                }
-                "delete" if committed => expected.retain(|r| r.0 % 2 == 0),
-                "compact" => expected = TRANSFER.to_vec(),
-                "flush" => expected.extend_from_slice(EXTRA),
-                "amend" | "retract" => {
-                    expected.extend_from_slice(EXTRA);
-                    if committed && op == "amend" {
-                        expected[0] = AMEND[0];
-                        expected[4] = AMEND[1];
-                    } else if committed {
-                        expected.retain(|r| r.0 != 1 && r.0 != 6);
-                    }
-                }
-                "flush_amended" => {
-                    expected = vec![AMEND[0], BASE[2], BASE[3], AMEND[1]];
-                }
-                "insert" if committed => expected.extend_from_slice(EXTRA),
-                _ => {}
-            }
+            let expected = rows_after(op, committed);
             let db = ChunkDb::open(path).unwrap();
             verify(&db, &expected);
             if matches!(op, "flush" | "compact") {
@@ -215,6 +230,67 @@ fn interrupted_writes_publish_whole_batches() {
                 .unwrap();
             drop(db);
             verify(&ChunkDb::open(path).unwrap(), &expected);
+        }
+    }
+}
+
+/// Every write stops at each of its phases while another thread reads. The
+/// read must return, although the writer holds the table, and must see all of
+/// the write or none of it. It never goes back to the state before.
+#[test]
+fn reads_during_a_write_do_not_wait_and_see_it_whole() {
+    use std::sync::mpsc;
+    for op in [
+        "update", "delete", "amend", "retract", "buffer", "compact", "flush", "flush_amended",
+        "insert",
+    ] {
+        for max_cell_rows in [None, Some(4), Some(2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let last = match op {
+                "compact" | "flush" | "flush_amended" | "insert" => "catalog_durable",
+                _ => "wal_durable",
+            };
+            // After a reopen the file index is not in memory, and the first
+            // read arrives when the write is durable but not yet visible.
+            for reopened in [false, true] {
+                let path = format!("{path}/{reopened}");
+                let mut db = prepare(&path, op, max_cell_rows);
+                if reopened {
+                    drop(db);
+                    db = ChunkDb::open(&path).unwrap();
+                }
+                let db = Arc::new(db);
+                let (before, after) = (rows_after(op, false), rows_after(op, true));
+                let reader = db.clone();
+                let seen = std::rc::Rc::new(RefCell::new(vec![]));
+                let log = seen.clone();
+                let whole = after.clone();
+                let probe = move |phase: &str| {
+                    if reopened && phase != last {
+                        return;
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    let reader = reader.clone();
+                    std::thread::spawn(move || tx.send(rows(&reader)));
+                    let found = rx
+                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .unwrap_or_else(|_| panic!("{op}: a read waits at {phase}"));
+                    let mut log = log.borrow_mut();
+                    let started = log.iter().any(|(_, new)| *new);
+                    let new = found == whole;
+                    assert!(new || (found == before && !started), "{op} at {phase}: {found:?}");
+                    log.push((phase.to_owned(), new));
+                };
+                PROBE.with(|slot| *slot.borrow_mut() = Some(Box::new(probe)));
+                run(&db, op);
+                PROBE.with(|slot| slot.borrow_mut().take());
+                let phases: Vec<_> = seen.borrow().iter().map(|(phase, _)| phase.clone()).collect();
+                assert!(phases.iter().any(|phase| phase == last), "{op}: {phases:?}");
+                verify(&db, &after);
+                db.collect_garbage(TABLE, std::time::Duration::ZERO).unwrap();
+                verify(&db, &after);
+            }
         }
     }
 }
