@@ -673,6 +673,11 @@ impl BatchInserter {
             let Some(wanted) = targets.get(&(coord.level, coord.row_bucket)) else {
                 continue;
             };
+            // Comparing is much cheaper than hashing every stored ID, and few
+            // calls look for IDs all over a cell.
+            let (Some(&low), Some(&high)) = (wanted.iter().min(), wanted.iter().max()) else {
+                continue;
+            };
             let path = chunk_path(&self.base_path, table, &coord, version);
             let file = std::fs::File::open(&path)?;
             let mut key = b"ids:".to_vec();
@@ -689,7 +694,10 @@ impl BatchInserter {
                 batch
             };
             for &id in batch_ids(&stored)? {
-                if wanted.contains(&id) && actual.insert(id, coord.cell()).is_some() {
+                if (low..=high).contains(&id)
+                    && wanted.contains(&id)
+                    && actual.insert(id, coord.cell()).is_some()
+                {
                     return Err(ChunkDbError::Serialization(format!(
                         "duplicate stored __row_id {id}"
                     )));
