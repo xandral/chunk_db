@@ -1,34 +1,178 @@
 # ChunkDB
 
-> **Experimental prototype** — APIs, storage formats, and chunking strategies are subject to change. This project explores whether multi-dimensional chunking (as used in array stores like Zarr) can be applied to tabular/relational data to improve query performance on selective workloads. Expect bugs and rough edges.
+An embedded Rust library that archives sensor measurements in open Parquet
+files. It writes one file per time window and group of sensors, so a query for
+"these sensors in this hour" opens only the files that can contain the answer.
+New measurements and corrections are durable and visible when the call returns.
+The files can be read by DuckDB, pandas, Spark or anything else that reads
+Parquet, without this library.
+
+> **Experimental.** APIs and formats can still change, and it has not been used
+> in production. See [what has been verified](#what-has-been-verified) and the
+> [limitations](#known-issues-and-limitations).
 >
-> **AI-assisted development**: This project was built with significant assistance from Claude (Anthropic). Implementation, benchmarks, and documentation were developed collaboratively between a human developer and an AI assistant.
+> **AI-assisted development.** Implementation, benchmarks and documentation
+> were developed by a human developer together with Claude (Anthropic).
 
-The [design document](docs/design.md) (Italian) defines the proposed storage
-architecture, transaction semantics, implementation steps and validation plan.
-It distinguishes the existing prototype from features still to be built.
+**When it fits:** one process records measurements, corrects some of them
+later, reads recent or selected windows, and other programs need the files.
 
-A columnar storage engine built on Arrow and Parquet that physically partitions
-data across four dimensions — row buckets, column groups, hash buckets and
-range buckets — and refines overloaded row/hash/range cells locally. Queries
-can skip irrelevant rectangles from their coordinates before reading data.
+**When it does not:** for SQL, joins and totals over the whole archive use
+[DuckDB](https://duckdb.org), also directly on these files. For many writers or
+several processes that write the same table use a database server. The
+[comparison](#compared-with-duckdb) shows where each one is faster.
 
-Inspired by the [Zarr](https://zarr.dev/) chunked array model, ChunkDB
-investigates applying the same idea to tabular data: split a logical table into
-a grid of small, independently addressable Parquet files, each identified by a
-multi-dimensional coordinate.
+The partitioning is inspired by the [Zarr](https://zarr.dev/) chunked arrays:
+a table is a grid of files, each identified by a multi-dimensional coordinate.
 
-**Before upgrading an existing database**, stop the old executable and copy the
-entire database directory, including `wal/patches.wal`. The first open scans
-the ID column of live Snowflake chunks and checks buffered rows before
-checkpointing the legacy log. Allow extra time for this scan. If the WAL is
-missing, restore a complete backup. Older executables can discard the new log
-on open. Use the backup for rollback.
+- [Getting started](#getting-started) · [Reading the files with other programs](#reading-the-files-with-other-programs) · [Query API](#query-api)
+- [Durability and concurrency](#durability-and-concurrency) · [Upgrading](#upgrading-an-existing-database)
+- [How it works](#core-idea) · [Limitations](#known-issues-and-limitations) · [Release notes](docs/release-0.6-robustness.md) · [Design](docs/design.md) (Italian)
 
-Each table needs its own physical directory. Creation refuses an existing
-directory for a new table. Opening a database rejects aliases and symlinks
-in table or chunk directories. Garbage collection checks the directory again
-before removing files.
+---
+
+## Getting started
+
+```rust
+let mut db = ChunkDb::open(path)?;
+db.create_table(
+    TableBuilder::new("measurements", path)
+        .add_column("time", "Int64", false)
+        .add_column("sensor", "Utf8", false)
+        .add_column("value", "Float64", true)
+        .add_range_dimension("time", 3_600_000) // one hour per file
+        .add_hash_dimension("sensor", 4) // four groups of sensors
+        .chunk_rows(1_000_000)
+        .with_snowflake_id() // sensors can measure at the same instant
+        .build(),
+)?;
+
+// `batch` is an Arrow RecordBatch with time, sensor and value.
+// It is on disk and visible to queries when the call returns.
+db.insert_buffered("measurements", &batch)?;
+
+let pump = db.select_all("measurements").filter(Filter::eq("sensor", "pump"));
+let maximum = block_on(pump.max_f64("value"))?;
+
+// Write what is buffered or corrected into the Parquet files, then remove
+// the files replaced more than an hour ago.
+db.compact("measurements")?;
+db.collect_garbage("measurements", Duration::from_secs(3600))?;
+```
+
+[`examples/sensor_archive.rs`](examples/sensor_archive.rs) is the complete
+program, with a correction: `cargo run --example sensor_archive`. Queries are
+futures that need no runtime: `futures::executor::block_on` is enough, and
+Tokio works too. Table definitions are saved in the database and loaded by
+`ChunkDb::open`.
+
+Choose time windows and sensor groups so that a file holds at least tens of
+thousands of rows. Many small files take more space and are slower to read. The default grid
+is fixed. `.max_cell_rows(n)` makes files that outgrow `n` rows split, which
+helps when some sensors measure much more than others.
+
+### Reading the files with other programs
+
+Do not read the whole folder. It also holds files that have been replaced but
+not yet removed, and some rows would be counted twice. `manifest.json` lists the
+current files:
+
+```sql
+-- DuckDB
+SET VARIABLE files = (
+    SELECT list('db/measurements/' || file.path)
+    FROM (SELECT unnest(files) AS file
+          FROM read_json('db/measurements/manifest.json')));
+SELECT sensor, avg(value) FROM read_parquet(getvariable('files')) GROUP BY sensor;
+```
+
+```python
+import json
+from pathlib import Path
+import pyarrow.dataset as ds
+
+table = Path("db/measurements")
+manifest = json.loads((table / "manifest.json").read_text())
+data = ds.dataset([str(table / f["path"]) for f in manifest["files"]])
+```
+
+- The manifest is replaced atomically, so a reader finds one complete list.
+- Buffered rows and pending corrections are not in the files. `compact` writes
+  them.
+- A program that is reading needs its files to stay. Give `collect_garbage` a
+  minimum age longer than the longest read. The age counts from the moment a
+  file leaves the manifest.
+- With several [column groups](#2-column-groups-vertical-partitioning) each file
+  holds some of the columns. `column_group` tells which: read each group and
+  join them on `__row_id`.
+
+### Corrections and buffered writes
+
+```rust
+// Update rows (the batch carries __row_id and all table columns) or delete
+// them by __row_id. Each call is one synced log record and one commit.
+db.update_rows("measurements", &corrected)?;
+db.delete_rows("measurements", &[row_id_a, row_id_b])?;
+
+// Buffered inserts need new identities. Corrections also reach the rows that
+// are still in the buffer, without writing it to Parquet.
+db.insert_buffered("measurements", &batch)?;
+db.flush_hot_buffer("measurements")?;
+
+// The same through a handle that writes the files every `buffer_capacity` rows.
+let mut stream = db.stream_inserter("measurements", StreamConfig::default())?;
+stream.write(&batch)?;
+stream.close()?;
+
+// Compact in the background when enough corrections are pending.
+let compaction = db.start_auto_compaction("measurements", AutoCompactionConfig::default());
+```
+
+Each `insert`, `insert_buffered`, `update_rows` or `delete_rows` call publishes
+one logical change to one table. A transaction spanning several calls or tables
+is outside the API. Direct inserts replace matching IDs in the same leaf.
+Buffered inserts require new IDs. Duplicate IDs in a batch, updates or deletes
+targeting absent rows, and changes that would move an existing ID between cells
+return an error. To relocate a row, delete and insert it in two separate calls.
+Readers can observe the gap between them.
+
+A `StreamInserter` can return `ChunkDbError::BufferedCommit` if a write was
+journaled and the automatic flush failed. Retry the flush alone in this case.
+
+### Durability and concurrency
+
+- A successful write has been synced to the disk, with `F_FULLFSYNC` on macOS.
+  After an abrupt exit the log is replayed on open.
+- A table has one writer at a time. Queries never wait for it: they see the
+  table before or after each change, never in the middle.
+- One process opens a database at a time. A second one gets an error, but can
+  read the files through the manifest.
+- `ChunkDb::open` refuses, without changing anything, a database written in a
+  more recent format, or a copy that lacks its log or catalog.
+- Merged cells are cached in memory up to 64 MiB. Query results are built in
+  memory.
+
+### What has been verified
+
+The tests compare the engine with independent models of the data, stop the
+process at each step of every write operation, and read while others write.
+They run on local disks. Power loss, network filesystems, failing hardware,
+archives larger than memory and runs of several days have not been tested.
+
+### Upgrading an existing database
+
+Stop the program and copy the entire database directory, including
+`wal/patches.wal`. The first open scans the ID column of live Snowflake chunks
+and checks buffered rows before checkpointing an old log. Allow extra time for
+this scan. Do not open the database with an older version afterwards: it can
+discard pending changes. Use the copy to go back.
+
+Each table needs its own directory. Creating a table refuses a directory that
+holds anything else than what an interrupted creation leaves. Opening a
+database rejects aliases and symlinks in table or chunk directories. Garbage
+collection checks the directory again before removing files.
+
+---
 
 ## Core idea
 
@@ -180,7 +324,9 @@ at its own level.
 
 ```
 <base_path>/
+├── FORMAT               <-- version of this layout
 ├── <table_name>/
+│   ├── manifest.json    <-- current files, for other programs
 │   ├── chunks/
 │   │   ├── chunk_r0_c0_h7_rg4610_v1.parquet
 │   │   ├── chunk_r0_c1_h7_rg4610_v1.parquet
@@ -222,99 +368,14 @@ that cannot match:
 
 Each Parquet file has per-column min/max statistics per row group. Row groups
 whose statistics prove no row can match (e.g., `max < filter_value` for a
-`>=` filter) are skipped without reading data. For cells with pending changes,
-all row groups are eligible and filtering follows patch application.
+`>=` filter) are skipped without reading data. In a cell with pending
+corrections, a row group is also read if it may hold a corrected row whose new
+values satisfy the filter.
 
 ### Layer 3: row-level filtering (Arrow SIMD)
 
 Arrow evaluates the Boolean expression tree on the surviving rows. Disjunctions
 use null-aware masks, including when a row matches more than one branch.
-
----
-
-## Getting started
-
-```rust
-use std::sync::Arc;
-use arrow::array::{Int64Array, StringArray};
-use chunk_db::{ChunkDb, TableBuilder, Filter, RecordBatch};
-
-// Open (or create) a database
-let mut db = ChunkDb::open("/tmp/mydb")?;
-
-// Define a table
-let config = TableBuilder::new("events", "/tmp/mydb")
-    .add_column("timestamp", "Int64", false)
-    .add_column("sensor_id", "Utf8", false)
-    .add_column("value", "Int64", true)
-    .chunk_rows(1_000_000)          // deliberately coarse level-zero row grid
-    .add_hash_dimension("sensor_id", 4)
-    .add_range_dimension("timestamp", 3600)
-    .max_cell_rows(100_000)         // refine row/hash/range on overflow
-    .with_snowflake_id()            // sensors can report at the same instant
-    .build();
-
-db.create_table(config)?;
-
-// Insert data (Arrow RecordBatch)
-let batch = RecordBatch::try_from_iter(vec![
-    ("timestamp", Arc::new(Int64Array::from(vec![0, 1, 2])) as _),
-    ("sensor_id", Arc::new(StringArray::from(vec!["s0", "s1", "s0"])) as _),
-    ("value",     Arc::new(Int64Array::from(vec![100, 200, 300])) as _),
-])?;
-db.insert("events", &batch)?;
-
-// Query
-let count = db.select_all("events")
-    .filter(Filter::eq("sensor_id", "s0"))
-    .count().await?;
-
-let rows = db.select(&["timestamp", "value"])
-    .from("events")
-    .filter(Filter::between("timestamp", 0, 1))
-    .execute().await?;
-```
-
-Table configurations persist in the catalog. On restart, `ChunkDb::open`
-reloads all tables automatically (and replays the WAL — see below).
-
-### Mutations and the hot buffer
-
-```rust
-// Update rows (batch must carry __row_id + all table columns) and delete by
-// __row_id. Each call journals its entire batch in one synced WAL frame.
-// The two calls below are separate commits.
-db.update_rows("events", &updated_batch)?;
-db.delete_rows("events", &[row_id_a, row_id_b])?;
-db.compact("events")?;              // materialize changes for this table
-
-// Buffered inserts require new identities. They are immediately queryable.
-db.insert_buffered("events", &batch)?;
-db.flush_hot_buffer("events")?;     // materialize (merge-on-write)
-
-// StreamInserter writes through the hot buffer: every write() is durable and
-// queryable at once; the buffer is materialized at the row threshold.
-let mut stream = db.stream_inserter("events", StreamConfig::default())?;
-stream.write(&batch)?;
-stream.close()?;
-
-// Remove superseded chunk versions / pre-split parents from disk.
-db.collect_garbage("events", std::time::Duration::from_secs(60))?;
-```
-
-A table has one writer at a time. Each `insert`, `insert_buffered`,
-`update_rows` or `delete_rows` call publishes one logical change to that
-table. A transaction spanning several calls or tables is outside the API.
-Direct inserts replace matching IDs in the same leaf. Buffered inserts require
-new IDs. Duplicate IDs in a batch, updates or deletes targeting absent rows,
-and changes that would move an existing ID between cells return an error.
-To relocate a row, delete and insert it in two separate calls. Readers can
-observe the gap between them.
-
-A `StreamInserter` can return `ChunkDbError::BufferedCommit` if a write was
-journaled and the automatic flush failed. Retry the flush alone in this case.
-The [recovery tests](src/write/crash_tests.rs) interrupt the process at
-known points. Power loss and failed storage devices need separate testing.
 
 ---
 
@@ -361,23 +422,26 @@ db.select_all("events")
     .execute().await?;
 
 // Aggregations
-db.select_all("events").count().await?;          // -> i64
-db.select_all("events").sum("value").await?;     // -> i64
-db.select_all("events").avg("value").await?;     // -> f64
-db.select_all("events").min("value").await?;     // -> Option<i64>
-db.select_all("events").max("value").await?;     // -> Option<i64>
+db.select_all("events").count().await?;          // -> number of rows
+db.select_all("events").sum("status").await?;    // integer columns
+db.select_all("events").min("status").await?;    // -> Option
+db.select_all("events").max("status").await?;    // -> Option
+db.select_all("events").sum_f64("value").await?; // floating-point columns
+db.select_all("events").min_f64("value").await?; // -> Option<f64>
+db.select_all("events").max_f64("value").await?; // -> Option<f64>
+db.select_all("events").avg("value").await?;     // both -> f64
 
 // Limit
 db.select_all("events").limit(100).execute().await?;
 ```
 
 `limit(n)` applies before aggregation on the matching rows. Row order is
-unspecified. `count` counts rows. Other aggregates skip null values.
-`sum`, `min` and `max` accept integer columns and report out-of-range results.
-`avg` also accepts floating-point inputs. With no valid inputs, `sum` and
-`avg` return zero and `QueryBuilder::min/max` return `None`. For the direct
-executor, `min_opt` and `max_opt` preserve the distinction between an empty
-result and a valid integer extreme.
+unspecified. `count` counts rows. Other aggregates skip null values. With no
+valid inputs, sums and `avg` return zero and the extremes return `None`.
+
+`sum`, `min` and `max` accept integer columns only and report out-of-range
+results. The `_f64` variants accept floating-point columns. `sum_f64`
+compensates rounding errors, and a NaN makes its result NaN.
 
 ### Filter constructors
 
@@ -391,7 +455,12 @@ result and a valid integer extreme.
 | `Filter::lte(col, val)` | `col <= val` |
 | `Filter::between(col, lo, hi)` | `col >= lo AND col <= hi` (returns two filters) |
 
-Filter values accept `i64`, `i32`, `u64`, `&str`, `String`, and `bool` via `Into<FilterValue>`.
+Filter values accept `i64`, `i32`, `u64`, `f64`, `f32`, `&str`, `String` and
+`bool` via `Into<FilterValue>`.
+
+On floating-point columns comparisons follow IEEE 754: a NaN in the data
+satisfies only `neq`, and -0.0 equals 0.0. NaN as a filter value is an error, and
+so is an integer that the column cannot represent exactly.
 
 ### Column projection optimization
 
@@ -422,10 +491,11 @@ db.insert("events", &batch)
   -> for each coordinate:
        if coordinate already exists in catalog:
          read existing parquet, concat, dedup by __row_id (merge-on-write)
-       sort by range/hash/__row_id; write bounded row groups + Bloom filters
+       sort by range/hash/__row_id; write bounded row groups
        sync file and directory entry
   -> publish all coordinates and WAL retirement points in one synced sled batch
   -> for each overflow: measure every valid axis and split recursively
+  -> replace manifest.json
 
 db.insert_buffered / StreamInserter::write
   -> assign __row_id, fsync the batch to the WAL (hot buffer)
@@ -433,9 +503,10 @@ db.insert_buffered / StreamInserter::write
      at flush (threshold / flush_hot_buffer / compact)
 
 db.update_rows / db.delete_rows
-  -> flush the hot buffer, route by row cell
-  -> fsync a patch record to the WAL (no Parquet rewrite)
-  -> applied merge-on-read at query time; materialized by compaction/splits
+  -> find each row in its cell or in the hot buffer
+  -> fsync one record to the WAL (no Parquet is written)
+  -> applied merge-on-read at query time; materialized by compaction/splits,
+     or together with the buffered row at flush
 
 db.compact / db.rebalance
   -> materialize patches, then coalesce underfilled local sibling leaves
@@ -447,7 +518,7 @@ db.compact / db.rebalance
 db.select(...).filter(...).execute()
   -> build extended projection (user columns + filter columns)
   -> prune_snapshot
-       use the captured coordinates and versions
+       use the captured coordinates and versions (never waits for a writer)
        eliminate by hash, range, column group, version
   -> group surviving chunks by RowKey (row + every bucket/local level)
   -> parallel scan with Rayon
@@ -476,7 +547,7 @@ When a query spans multiple column groups, batches are joined on `__row_id`:
 
 Rayon distributes the row cells and their column groups across its workers.
 The async query API currently performs synchronous file reads on these workers.
-Tokio manages the background compaction loop.
+Background compaction runs on a dedicated thread.
 
 ### Catalog
 
@@ -498,7 +569,8 @@ Each buffered insert, update or delete writes and syncs a single frame in
 `wal/patches.wal`. On open, the engine replays complete frames and omits the
 entries already materialized in the catalog. An incomplete final frame is
 discarded. A checksum failure stops recovery before checkpointing.
-The WAL is checkpointed on open and when no pending changes remain.
+The WAL is checkpointed on open, when no pending changes remain, and when it
+has doubled since the last checkpoint (from 4 MiB).
 An exclusive lock on `wal/patches.wal.lock` survives checkpoints. Drop all
 clones of `db.patch_log()` before reopening. The lock file can remain on disk
 after the operating system releases the lock.
@@ -517,10 +589,12 @@ src/
     hash_registry.rs       Level-aware xxh3 hash bucketing
     range_stats.rs         Global min/max statistics per range dimension
   storage/
+    manifest.rs            manifest.json: the current files, for other programs
+    format.rs              FORMAT: version of the on-disk layout
     chunk_coord.rs         CellCoordinate, adaptive ChunkCoordinate, ChunkInfo
     chunk_naming.rs        Filename format/parse, chunk_path()
-    parquet_writer.rs      Sort, bounded row groups, Bloom filters, SNAPPY
-    chunk_cache.rs         In-memory cache of merged chunks (per tx snapshot)
+    parquet_writer.rs      Sort, bounded row groups, encoding by size, SNAPPY
+    chunk_cache.rs         Bounded in-memory cache of merged chunks
   partitioning/
     row_index.rs           bucket_at_level(), cell_row_range(), split math
     level_map.rs           Adaptive row grid: refined cells + routing guard
@@ -537,12 +611,12 @@ src/
     patch_wal.rs           WAL backing the PatchLog (fsync, replay, checkpoint)
     patch_apply.rs         Merge-on-read patch application + projection
     compaction.rs          Compactor: base + patches -> clean new version
-    auto_compaction.rs     Background compaction task
+    auto_compaction.rs     Background compaction thread
     crash_tests.rs         Process interruption and recovery tests
   query/
     filter.rs              Filter, FilterOp, FilterValue, CompositeFilter (OR)
     pruning.rs             Level-aware candidate selection on pinned coordinates
-    aggregate.rs           Null-aware integer aggregates and floating-point means
+    aggregate.rs           Null-aware integer and floating-point aggregates
     query_builder.rs       Fluent API (select/filter/count/sum/...)
     direct_executor.rs     Query execution, patches, hot-buffer union, filters
     chunk_merger.rs        RowKey grouping and vertical join
@@ -556,18 +630,19 @@ src/
 |---|---|
 | arrow 53, parquet 53 | Columnar format, compute kernels, Parquet I/O |
 | thiserror | Error type derivation |
-| tokio | Async runtime |
+| futures | Async queries, without a runtime |
 | rayon | Data parallelism |
 | sled | Embedded persistent catalog |
 | xxhash-rust (xxh3) | Hash bucketing and row ID hashing |
-| bincode, serde | Catalog serialization |
+| bincode, serde, serde_json, serde_yaml | Catalog, manifest and table configuration |
 
 ---
 
 ## Tests and examples
 
 ```bash
-cargo test                                      # 102 active tests
+cargo test --all-targets                        # library, contracts, examples
+cargo run --example sensor_archive              # the program of this page
 cargo run --example playground --release        # interactive demo
 cargo run --example query_benchmark --release   # simple query benchmark
 
@@ -579,28 +654,40 @@ cargo run --release --features duckdb-benchmark --example chunkdb_vs_duckdb_benc
 
 See [`examples/README.md`](examples/README.md) for the full list of examples and API reference.
 
-### Persistent engine results
+### Compared with DuckDB
 
-The [recovery and performance report](docs/review-generale-2026-12-21/correzioni.md)
-covers the corrected engine. With 174,720 UCI rows and 64 pending updates,
-the adaptive layout's median SUM fell from 50.89 to 4.21 ms. Both fixed
-layouts also improved. The larger fixed cells took 4.03 ms on the same scan.
-These results cover a local workload and single-table commits.
+Medians on 2026-12-28, on one Mac laptop: two threads, data already in memory,
+DuckDB 2.0.1 without a primary key, both syncing every commit to the disk. The
+input is a [recording of 17 industrial sensors](https://doi.org/10.24432/C5CW21)
+repeated to 25.2 million rows.
 
-### Earlier layout benchmark
+| | ChunkDB | DuckDB |
+|---|---:|---:|
+| Size on disk | **53 MiB** | 144 MiB |
+| Append 73 measurements | **5.0 ms** | 6.9 ms |
+| Correct one stored measurement | 7.0 ms | **4.0 ms** |
+| 10 seconds of all sensors | 0.8–1.0 ms | **0.6 ms** |
+| 1 hour of one sensor | 38–40 ms | **6.1 ms** |
+| Sum of everything | 154–174 ms | **6.0–6.5 ms** |
+| Import | 15–16 s | **3.3 s** |
 
-The Phase 3 benchmark varies uniform/Zipf data and ordered/UUID row IDs. On
-500k rows, the adaptive grid reduces the uniform ordered layout from 832 files
-(100% small) to 68 files (4.4% small), and an equality filter on the hash key
-runs in 0.757ms versus 16.721ms for the sorted-Parquet baseline. The same
-baseline remains substantially faster on time ranges and full scans.
+With one million rows, recording and correcting while 40 queries per second
+run, 95% of the queries end within 13–19 ms (DuckDB 12–16). A correction takes
+10–13 ms (DuckDB 12–14).
 
-With UUID or Zipf data, 92-100% of adaptive files can still be underfilled:
-split-on-overflow cannot coalesce level-zero cells that started too small. The
-project is therefore promising as a selective-query layout, but is not yet a
-general-purpose HTAP engine. See the complete methodology, raw results and
-go/no-go decision in
-[`docs/decisive-tests-and-verdict.md`](docs/decisive-tests-and-verdict.md).
+DuckDB reads faster, above all long periods. ChunkDB takes less space on this
+data, keeps up with a recording, and leaves the files open to other programs
+while it writes: another process cannot open a DuckDB file that is being
+written. These sensors have few distinct values, and other data can compress
+less.
+
+[`examples/archive_scale.rs`](examples/archive_scale.rs) and
+[`benchmarks/comparison/scale.py`](benchmarks/comparison/scale.py) measure the
+table. The [release notes](docs/release-0.6-robustness.md#misure) compare with the
+previous version. Older reports describe the engine of their date:
+[comparison with four databases](docs/confronto-htap-2026-12-23.md),
+[layouts](docs/decisive-tests-and-verdict.md),
+[recovery](docs/review-generale-2026-12-21/correzioni.md).
 
 ### Benchmarks
 
@@ -619,12 +706,13 @@ See [`benchmarks/README.md`](benchmarks/README.md) for full documentation, param
 Run `cargo test --locked --offline --all-targets` for the library, integration
 tests and examples. The [recovery tests](tests/recovery_contract.rs) cover
 legacy IDs, WAL ownership, missing files, integer keys and split order. The
+[external reader tests](tests/external_files.rs) check the manifest. The
 [public contract tests](tests/engine_contract.rs) compare rows and aggregates
 against input-derived expectations through cache use, compaction and reopen.
 
 | Area | Covers |
 |---|---|
-| Library tests (78) | Row/hash/range refinement math, topology snapshots, legacy migration, filenames, patch WAL/application, cache and range stats |
+| Library tests | Row/hash/range refinement math, topology snapshots, legacy migration, filenames, patch WAL/application, cache and range stats |
 | Query/write integration | Multi-batch insert, pruning, all filter ops, aggregations, projections, OR, limit, column groups + vertical join, negative timestamps |
 | Mutations & concurrency | Snapshot-safe cache, updates/deletes, partition-key rejection, WAL replay, concurrent insert/compaction and GC |
 | Adaptive grid | Row/hash/range split, exact level-aware pruning, reopen, column groups, sibling merge, physical sort/row groups and concurrent routing |
@@ -736,23 +824,24 @@ to store separately blocks of columns.
    files, especially with UUID and skewed dimensions.
 2. **Manual GC.** Long-lived readers pin old Parquet versions. Run
    `collect_garbage` after dropping them to release those files.
-3. **Snapshot capture.** A new executor can wait for an ongoing table write,
-   including its I/O. Existing executors can keep reading their pinned versions.
-4. **Catalog enumeration.** Pruning starts from every live coordinate in
-   the table. Capturing a snapshot also copies references to its pending batches.
-5. **Serialized writers.** Inserts, buffered writes, updates, deletes,
-   compaction, rebalancing and GC share one writer lock per table.
-6. **Bloom filters.** Parquet Bloom filters are sized to each row group's
-   maximum number of keys. The reader uses coordinates and statistics.
-7. **Recovery coverage.** Tests cover abrupt process exits and truncated WAL
+3. **Catalog enumeration.** Pruning starts from every live coordinate in
+   the table. A snapshot also copies references to its pending batches.
+4. **Serialized writers.** Inserts, buffered writes, updates, deletes,
+   compaction, rebalancing and GC share one writer lock per table. A writer
+   waits while the buffer is written to Parquet.
+5. **Recovery coverage.** Tests cover abrupt process exits and truncated WAL
    writes on local storage. Power loss, network filesystems and failed hardware
    remain unverified.
+6. **Aging dependencies.** `bincode` 1 and `serde_yaml` are no longer
+   maintained, and `sled` announces a format change. Replacing them changes the
+   on-disk format, which the `FORMAT` file now allows. See the
+   [plan](docs/release-0.6-robustness.md#next).
 
 ### Limitations
 
-- **Experimental status**: This is a research prototype. APIs and storage
-  formats may change; level-zero coordinate keys have a migration path, but
-  there is no general on-disk format migration framework.
+- **Experimental status**: APIs and storage formats may change. The `FORMAT`
+  file makes an older library refuse newer databases. Conversions between
+  formats will be written when a format changes.
 - **Updates/deletes are patch-based**: `update_rows`/`delete_rows` journal patches applied merge-on-read; heavy un-compacted patch volume slows reads until compaction. Updates must carry the full table schema.
 - **Dimension interaction**: Chunk size is the intersection of every axis.
   Adaptive refinement prevents oversized leaves; it cannot yet combine sparse
@@ -766,7 +855,7 @@ to store separately blocks of columns.
   buffered rows and patches. Retain the executor to repeat a read. Each
   query builder captures a new view on execution. Historical snapshots cannot
   be reopened after the executor is dropped or the process exits.
-- **Batch-in-memory reads**: Queries currently materialize all matching chunks into `Vec<RecordBatch>` in memory before returning. For large result sets this can cause high memory usage. A streaming approach (returning an async `RecordBatchStream` that yields batches lazily as chunks are read) is planned but not yet implemented.
+- **Batch-in-memory reads**: Queries materialize all matching chunks into `Vec<RecordBatch>` in memory before returning. For large result sets this can cause high memory usage. A streaming approach (returning an async `RecordBatchStream` that yields batches lazily as chunks are read) is planned but not yet implemented.
 - **Query API surface**: The current filter API (`Filter::eq`, `Filter::between`, `.or()`) covers common cases but remains low-level and verbose for complex predicates. A future goal is to simplify the API (e.g., more ergonomic compound filters, builder-style predicates) and extend operator coverage (e.g., `IN`, `LIKE`, range operators on strings). This is not urgent but would improve usability.
 
 
@@ -784,16 +873,13 @@ records the earlier adaptive-grid plan. Progress against that historical plan:
 | 1 | Queryable hot buffer + insert-side WAL, orphan GC | ✅ release 0.4 — [docs/release-0.4-hot-buffer-gc.md](docs/release-0.4-hot-buffer-gc.md) |
 | 2 | Adaptive row grid (`level` in coordinates, split-on-overflow, compact-on-split) | ✅ release 0.2 — [docs/release-0.2-adaptive-row-grid.md](docs/release-0.2-adaptive-row-grid.md) |
 | 3 | Local hash/range splits, sibling merge, in-file sort, bounded row groups and Bloom writes | ✅ release 0.5 — [docs/release-0.5-adaptive-multidimensional-grid.md](docs/release-0.5-adaptive-multidimensional-grid.md) |
-| Next | Logical-cell to packed-segment directory, immutable deltas and manifest MVCC | required by benchmark verdict |
-| 4 | Workload-driven splits (qd-tree style) | optional / research, after packing |
+| — | Robustness: buffered corrections, reads that do not wait, manifest, floats, format marker | ✅ release 0.6 — [docs/release-0.6-robustness.md](docs/release-0.6-robustness.md) |
+| Next | A trial with real measurements | before further work on the engine |
+| Later | Packed segments and immutable deltas ([design](docs/design.md)) | proposal |
 
-Earlier releases also shipped an in-memory chunk cache and background
-auto-compaction. The 0.2 code review and its gap analysis live in
+The 0.2 code review and its gap analysis live in
 [docs/review-0.2-code-review.md](docs/review-0.2-code-review.md).
 
-Operational backlog (not phase-bound): query-time Bloom consumption,
-formula-only candidate enumeration, power-loss testing, scheduled
-GC, streaming reads (`RecordBatchStream`), configurable concurrency,
-group-commit for the WAL and broader filter/operator coverage. A SQL:2023 MDA
-(multi-dimensional array) syntax layer over the coordinate model remains an
-exploratory idea.
+Operational backlog: power-loss testing, archives larger than memory, runs of
+several days, streaming reads (`RecordBatchStream`), scheduled GC, group commit
+for the WAL and broader filter/operator coverage.

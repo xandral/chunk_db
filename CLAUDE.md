@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-ChunkDB is an experimental Rust storage engine (research prototype, not production) that applies Zarr-style multi-dimensional chunking to tabular data. A table is physically split into many small Parquet files, each addressed by a 4D coordinate, so selective queries can skip chunks at the metadata level.
+ChunkDB is an experimental embedded Rust library that archives sensor measurements in open Parquet files (not production-ready). It applies Zarr-style multi-dimensional chunking to tabular data. A table is physically split into many small Parquet files, each addressed by a 4D coordinate, so selective queries can skip chunks at the metadata level.
 
 ## Commands
 
@@ -47,20 +47,29 @@ sled KV store at `<base_path>/catalog/` (src/catalog/version_catalog.rs) maps `b
 ### Write path (src/write/)
 
 - `BatchInserter` (batch_insert.rs): computes `__row_id`, groups rows by coordinate, **merge-on-write** (reads existing Parquet, concats, dedups by `__row_id`, rewrites a new version), bumps catalog version.
-- **Hot buffer** (release 0.4, docs/release-0.4-hot-buffer-gc.md): buffered inserts are `PatchOp::Insert` entries under key `hot:{table}` in the WAL-backed PatchLog — fsynced before ack, immediately queryable (union in the read path), replayed on `open`. Row ids are assigned at buffer time; `flush_hot` materializes through `BatchInserter::insert`, so a crash-replayed re-flush is deduplicated by `__row_id` (idempotent). `update_rows`/`delete_rows`/`compact` flush the hot buffer first (cell patches only reach materialized rows).
+- **Hot buffer** (release 0.4, docs/release-0.4-hot-buffer-gc.md): buffered inserts are `PatchOp::Insert` entries under key `hot:{table}` in the WAL-backed PatchLog — fsynced before ack, immediately queryable (union in the read path), replayed on `open`. Row ids are assigned at buffer time; `flush_hot` materializes through `BatchInserter::insert`, so a crash-replayed re-flush is deduplicated by `__row_id` (idempotent). Since release 0.6 `update_rows`/`delete_rows` journal changes to buffered rows as Update/Delete entries under the same hot key (merged by `merge_buffered`), without flushing. Reusing an ID deleted in the buffer flushes it first.
 - `StreamInserter` (stream_insert.rs): writes through the hot buffer (durable + queryable per `write()`), materializes at a row threshold.
 - **Updates/deletes** go through `PatchLog` (patch_log.rs): journal of Insert/Update/Delete patches keyed by chunk key + tx id, applied **merge-on-read** (patch_apply.rs) at query time. Since release 0.3 the PatchLog is **WAL-backed** (patch_wal.rs, `<base_path>/wal/patches.wal`): every mutation is fsynced before it is visible, replayed on `open`, checkpointed at open, and truncated when compaction/splits materialize everything. `PatchLog::new()` is the volatile variant (tests). Update/Insert patch batches carry the full table schema; compaction and splits project them per column group (`project_patches_to_schema`) before applying.
 - `Compactor` (compaction.rs): reads base Parquet + pending patches, writes a clean new version, clears patches. `AutoCompaction` (auto_compaction.rs) runs it on a background thread. A shared per-cell `CompactionLock` (src/concurrency/, key = patch key) mutually excludes compaction and cell splits; both skip cells they cannot lock.
-- `ChunkCache` (src/storage/chunk_cache.rs): in-memory cache of merged batches keyed by chunk key + the tx id patches were applied up to; invalidated/refreshed on writes and compaction.
+- `ChunkCache` (src/storage/chunk_cache.rs): in-memory LRU cache (1024 entries, 64 MiB) of merged batches, valid only for the exact file versions and patches they were built from.
+
+### Concurrency and publication (release 0.6)
+
+- Each table has a `write_lock` that serialises writes, compaction and GC. **Readers never take it.** They call `VersionCatalog::capture`, which copies the file list and the pending patches under one read guard of `chunk_index`.
+- A publication (`commit_grid_change`) commits to sled first, then replaces the files and retires the patches under one write guard of `chunk_index`. Never do disk I/O under that guard.
+- Lock order: write_lock → compaction_lock → allocation → wal → chunk_index → patches → pins/cache. `PatchLog`: `wal` then `patches`.
+- `BatchInserter::exclusive` runs every table write and then refreshes `<table>/manifest.json` (src/storage/manifest.rs), the list of current files for external readers. GC syncs the manifest before deleting, and a file's age restarts when it leaves the manifest.
+- `<base_path>/FORMAT` (src/storage/format.rs) holds the layout version. Raise it when an older library would misread the files.
+- Automatic compaction is a thread owned by `ChunkDb` and joined on drop. The library does not depend on Tokio (dev-dependency only).
 
 ### Read path (src/query/)
 
 Three pruning layers, coarse to fine:
 1. **Chunk-level** (pruning.rs): eliminate coordinates by hash bucket, range bucket overlap, column group, and version — no I/O.
-2. **Row-group**: Parquet per-column min/max statistics skip row groups.
+2. **Row-group**: Parquet per-column min/max statistics skip row groups, except those that may hold a pending correction whose new values satisfy the filter.
 3. **Row-level** (direct_executor.rs): Arrow compute kernels apply filters to surviving rows.
 
-Surviving chunks are grouped by RowKey (row_bucket + hash + range); when a query spans multiple column groups, batches are inner-joined on `__row_id` (`vertical_join` in chunk_merger.rs). Filter-only columns are added to the projection during scan, then stripped. After the scan, the table's **hot buffer is unioned in** (row-filtered, deduplicated by `__row_id` against a racing flush — chunk side wins). Parallelism: tokio for orchestration (semaphore-bounded, hardcoded 128), rayon inside tasks — deliberately no nested `par_iter`.
+Surviving chunks are grouped by RowKey (row_bucket + hash + range); when a query spans multiple column groups, batches are inner-joined on `__row_id` (`vertical_join` in chunk_merger.rs). Filter-only columns are added to the projection during scan, then stripped. After the scan, the table's **hot buffer is unioned in** (row-filtered, deduplicated by `__row_id` against a racing flush — chunk side wins). Parallelism: rayon over the row cells. Queries are futures that need no runtime.
 
 `QueryBuilder` (query_builder.rs) is the fluent public API: `db.select(...).from(...).filter(Filter::eq(...)).execute()/count()/sum()/...`.
 
@@ -72,11 +81,11 @@ Surviving chunks are grouped by RowKey (row_bucket + hash + range); when a query
 
 **docs/design.md is the current design reference (2026-09-05)** — read it before proposing structural changes. It separates implemented behavior from the proposed architecture: logical regions mapped to packed immutable segments, dense/sparse encodings, WAL-backed recent deltas, atomic write batches, pinned read views and manifest-based recovery/GC. Begin with its P0 benchmark corrections, then P1 offline packing; transactional integration follows the measured layout result. These are design targets, not implemented guarantees.
 
-The earlier Phases 1–3 shipped in releases 0.2–0.5, including local hash/range splits, sibling merges and Bloom writes. `docs/architecture-evolution.md` and release notes preserve that history; older summaries above may describe intermediate releases. `docs/decisive-tests-and-verdict.md` records historical benchmarks, now qualified by the oversized-Bloom finding in `docs/design.md`. Current transaction-ID filtering is not complete MVCC, and the existing GC does not pin reader generations.
+The earlier Phases 1–3 shipped in releases 0.2–0.5, including local hash/range splits, sibling merges and Bloom writes. `docs/architecture-evolution.md` and release notes preserve that history; older summaries above may describe intermediate releases. `docs/decisive-tests-and-verdict.md` records historical benchmarks, now qualified by the oversized-Bloom finding in `docs/design.md`. Release 0.6 (docs/release-0.6-robustness.md) hardened the current engine instead of starting P1: a trial with real measurements comes first. Views are per table and per executor, not historical MVCC.
 
 ## Documentation drift warnings
 
-- README.md was realigned 2026-07-12 (mutations, hot buffer, adaptive grid, project structure, roadmap). Its benchmark numbers still predate the adaptive grid/hot buffer.
+- README.md was rewritten 2026-12-28 for the sensor archive (release 0.6).
 - docs/agents.md describes a `.claude/agents/` agent ecosystem that is **not currently present** in the repo — treat it as a design/aspiration doc, not as available tooling.
 
 ## Conventions

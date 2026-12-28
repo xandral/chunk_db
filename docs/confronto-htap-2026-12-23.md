@@ -1,5 +1,23 @@
 # ChunkDB a confronto con DuckDB, SQLite e PostgreSQL
 
+> **Correzione del 28 dicembre 2026.** Tre confronti con DuckDB in questo
+> rapporto non erano alla pari. I numeri sotto restano quelli misurati allora, ma
+> i due vantaggi di ChunkDB su spazio e finestra di dieci secondi non reggono.
+>
+> - **Spazio.** Dei 42,0 MiB di DuckDB quasi tutto è l'indice della chiave
+>   primaria. Senza chiave gli stessi dati occupano 6,3 MiB, contro i 16,0 di
+>   ChunkDB.
+> - **Finestra di dieci secondi.** 1,20 contro 1,66 ms comprende la conversione
+>   delle righe in oggetti Python. Il solo motore impiega 0,64 ms, DuckDB fra 0,62
+>   e 0,65: è un pareggio.
+> - **Scritture.** Qui era DuckDB a essere avvantaggiato. Con
+>   `fsync_mode=STANDARD` su macOS non forza lo svuotamento della cache del disco,
+>   come fa invece ChunkDB. Con `fsync_mode=FULL` una correzione passa da circa 0,3
+>   a 4–5 ms e l'aggiunta di 73 righe da circa 2,8 a 7,5–7,8 ms.
+>
+> Il codice è cambiato dopo questo rapporto. Le misure aggiornate sono nelle
+> [note della versione 0.6](release-0.6-robustness.md).
+
 **Terrei ChunkDB come candidato per un archivio locale di telemetria, con griglia fissa. Per un carico HTAP che alterna correzioni e scansioni globali sceglierei DuckDB tra le configurazioni provate.** Su 1.048.320 campioni, ChunkDB fissa restituisce 7.280 righe in 1,20 ms di mediana a caldo e occupa 16,01 MiB dopo l'importazione. DuckDB impiega 1,66 ms e occupa 42,01 MiB. Se il client chiede solo la somma della stessa finestra, DuckDB passa in vantaggio. Sulla somma dell'intero archivio il divario sale a circa 29 volte a favore di DuckDB.
 
 Il risultato cambia anche quando si scrive. Con 40 letture e 10 lotti di correzioni al secondo, il p95 delle letture arriva a 34,14 ms sulla fissa e 10,72 ms su DuckDB. I tempi includono la coda. A 120 lotti al secondo la fissa completa il 61,8% delle scritture entro i tre secondi di carico e finisce le altre dopo. Il p95 delle sole letture non renderebbe visibile questo ritardo.

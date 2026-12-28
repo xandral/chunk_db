@@ -504,12 +504,14 @@ esistenti, da distinguere dal contratto proposto nelle sezioni precedenti.
 |---|---|---|
 | Formato | Arrow, Parquet, gruppi di colonne | Un file per coordinata/gruppo/versione; nessun packing |
 | Routing | `LevelMap`, `DimensionMap`, split row/hash/range e merge tra fratelli | Celle base indipendenti non accorpabili; nessuna codifica densa/sparsa distinta |
-| Scritture recenti | Un record WAL per chiamata su più celle, con checksum e sincronizzazione | Il buffer è per tabella e richiede ID nuovi |
+| Scritture recenti | Un record WAL per chiamata su più celle, con checksum e sincronizzazione; correzioni e cancellazioni raggiungono anche le righe nel buffer | Il buffer è per tabella e richiede ID nuovi |
 | Update/delete | Patch a riga intera e cancellazioni per `__row_id`, applicate in un passaggio per gruppo | Un cambio di cella richiede due operazioni separate |
 | Query | Pruning, filtri Arrow anche con OR, join verticale e proiezioni sulle patch | Enumera le coordinate della tabella e materializza i risultati in memoria |
 | Versioni | `create_executor` conserva le versioni dei file, le patch e il buffer della stessa vista | Lo snapshot vale per un esecutore e una tabella, senza storico riapribile |
-| Manutenzione | File sincronizzati, pubblicazione atomica nel catalogo, GC manuale che conserva i file dei lettori | Chi apre una nuova vista può attendere lo scrittore della tabella |
-| Bloom filter | Dimensionati in base alle righe del gruppo Parquet | Il lettore usa coordinate e statistiche Parquet |
+| Manutenzione | File sincronizzati, pubblicazione atomica nel catalogo, GC manuale che conserva i file dei lettori | Una vista non attende lo scrittore; gli scrittori della stessa tabella si attendono fra loro |
+| Bloom filter | Solo sulle dimensioni hash, dimensionati in base alle righe del gruppo Parquet | Il lettore usa coordinate e statistiche Parquet |
+| Lettori esterni | `manifest.json` elenca i file correnti di ogni tabella | Buffer e correzioni in sospeso entrano nei file con `compact` |
+| Formato su disco | Il file `FORMAT` fa rifiutare i database più recenti della libreria | Nessuna conversione fra formati ancora scritta |
 
 `LevelMap` descrive le suddivisioni sulla dimensione della riga; `DimensionMap`
 quelle locali su hash/range. Il routing è il procedimento che assegna una

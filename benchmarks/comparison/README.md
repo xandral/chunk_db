@@ -60,6 +60,18 @@ delays, edits and deletes are simulated. Source data by N. Helwig,
 E. Pignanelli and A. Schütze, [Condition Monitoring of Hydraulic
 Systems](https://doi.org/10.24432/C5CW21), UCI, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+### Larger archive
+
+The same trace repeated 24 times, 25.2 million rows, on ChunkDB and on DuckDB
+with an equally strict sync. Each program needs a new working directory.
+
+```sh
+"$py" -m pip install pyarrow
+export RAYON_NUM_THREADS=2
+cargo run --locked --release --example archive_scale -- "$d/input/24-base.csv" "$d/scale-chunkdb" 24
+"$py" "$bench/scale.py" "$d/input/24-base.csv" "$d/scale-duckdb" 24
+```
+
 ### Quick validation without a server
 
 ```sh
