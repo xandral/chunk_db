@@ -45,7 +45,16 @@ pub(crate) struct PatchWal {
     rewritten: u64,
     // Checkpointing replaces the data file. Keep the lock on a stable sibling
     // until the last owner of this WAL (including cloned PatchLogs) goes away.
-    _lock: File,
+    lock: File,
+}
+
+/// A process that is being created has a copy of the open files of its parent
+/// until its program starts. The lock would last as long as that copy if it
+/// were only closed.
+impl Drop for PatchWal {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl PatchWal {
@@ -85,7 +94,7 @@ impl PatchWal {
                 failed: false,
                 len: bytes.len() as u64,
                 rewritten: 0,
-                _lock: lock,
+                lock,
             },
             records,
         ))
@@ -396,6 +405,17 @@ mod tests {
                 assert_eq!(fs::read(&path).unwrap(), corrupted);
             }
         }
+    }
+
+    #[test]
+    fn closing_releases_the_lock_even_if_another_process_has_a_copy_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patches.wal");
+        let (wal, _) = PatchWal::open(&path, true).unwrap();
+        let _copy = wal.lock.try_clone().unwrap();
+        assert!(PatchWal::open(&path, true).is_err());
+        drop(wal);
+        PatchWal::open(&path, true).unwrap();
     }
 
     #[test]
