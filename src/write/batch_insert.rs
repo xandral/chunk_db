@@ -1679,6 +1679,7 @@ fn missing_row(id: u64) -> ChunkDbError {
     ChunkDbError::Config(format!("no live row with __row_id {id}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_candidate(
     axis: AdaptiveSplitAxis,
     parent: &CellCoordinate,
@@ -1810,6 +1811,7 @@ fn candidate_sort_key(candidate: &SplitCandidate) -> (usize, u16, usize, u8, usi
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn child_cell_for_row(
     axis: AdaptiveSplitAxis,
     parent: &CellCoordinate,

@@ -1,6 +1,6 @@
 use super::chunk_coord::ChunkCoordinate;
 use crate::{ChunkDbError, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Generate chunk filename from coordinate and version
 /// Format: `chunk_r{row}[_l{row-level}]_c{col}_h{buckets}[_hl{levels}]`
@@ -157,7 +157,7 @@ where
 }
 
 /// Get full path for a chunk
-pub fn chunk_path(base_dir: &PathBuf, table_name: &str, coord: &ChunkCoordinate, version: u64) -> PathBuf {
+pub fn chunk_path(base_dir: &Path, table_name: &str, coord: &ChunkCoordinate, version: u64) -> PathBuf {
     base_dir
         .join(table_name)
         .join("chunks")

@@ -574,8 +574,8 @@ fn should_read_row_group(
             // Statistics skip NaN, and no pruning operator matches one.
             (Statistics::Double(s), value) => value
                 .as_float_bound()
-                .map_or(true, |v| may_match(op, &v, s.min_opt(), s.max_opt())),
-            (Statistics::Float(s), value) => value.as_float_bound().map_or(true, |v| {
+                .is_none_or(|v| may_match(op, &v, s.min_opt(), s.max_opt())),
+            (Statistics::Float(s), value) => value.as_float_bound().is_none_or(|v| {
                 let wide = |v: Option<&f32>| v.map(|v| f64::from(*v));
                 may_match(op, &v, wide(s.min_opt()).as_ref(), wide(s.max_opt()).as_ref())
             }),

@@ -3,6 +3,7 @@ use arrow::array::{Int64Array, UInt64Array};
 use chunk_db::{
     partitioning::i64_to_ordered_u64 as rid, ChunkDb, Filter, RecordBatch, TableBuilder,
 };
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 const TABLE: &str = "samples";
@@ -173,14 +174,14 @@ async fn filtered_reads_with_pending_changes_match_a_row_model() {
         };
         for step in 0..32 {
             let id = next(n);
-            if model.contains_key(&id) {
+            if let Entry::Occupied(mut row) = model.entry(id) {
                 if step % 4 == 0 {
                     db.delete_rows(TABLE, &[rid(id)]).unwrap();
-                    model.remove(&id);
+                    row.remove();
                 } else {
                     let value = 10 * next(n + 2_000) - 10_000;
                     update(&db, id, value);
-                    model.insert(id, value);
+                    row.insert(value);
                 }
             }
             let (low, high) = (10 * next(n) - 10_000, 10 * next(n));

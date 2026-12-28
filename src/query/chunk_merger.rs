@@ -111,7 +111,7 @@ fn filter_batch_by_row_ids(batch: &RecordBatch, common_ids: &HashSet<u64>) -> Re
     // Apply filter to all columns
     let filtered_columns: Vec<ArrayRef> = batch.columns()
         .iter()
-        .map(|col| filter(col.as_ref(), &mask).map_err(|e| crate::ChunkDbError::Arrow(e)))
+        .map(|col| filter(col.as_ref(), &mask).map_err(crate::ChunkDbError::Arrow))
         .collect::<Result<Vec<_>>>()?;
 
     RecordBatch::try_new(batch.schema(), filtered_columns).map_err(Into::into)

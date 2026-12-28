@@ -1,15 +1,14 @@
 use std::collections::HashSet;
 use std::sync::RwLock;
 
+#[derive(Default)]
 pub struct CompactionLock {
     locks: RwLock<HashSet<Vec<u8>>>,
 }
 
 impl CompactionLock {
     pub fn new() -> Self {
-        Self {
-            locks: RwLock::new(HashSet::new()),
-        }
+        Self::default()
     }
 
     pub fn try_lock(&self, chunk_key: &[u8]) -> bool {

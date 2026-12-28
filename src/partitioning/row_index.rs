@@ -42,7 +42,7 @@ pub fn cell_row_range(bucket: u64, base_width: u64, level: u16) -> (u64, u64) {
     let w = base_width as u128;
     let ceil_div = |num: u128, shift: u16| -> u64 {
         let d = 1u128 << shift;
-        ((num + d - 1) / d).min(u64::MAX as u128) as u64
+        num.div_ceil(d).min(u64::MAX as u128) as u64
     };
     let start = ceil_div(bucket as u128 * w, level);
     let end = ceil_div((bucket as u128 + 1) * w, level);
