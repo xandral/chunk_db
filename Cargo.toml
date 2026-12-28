@@ -13,12 +13,10 @@ duckdb-benchmark = ["dep:duckdb"]
 [dependencies]
 # Arrow ecosystem
 arrow = { version = "53", features = ["prettyprint"] }
-parquet = { version = "53", features = ["async"] }
+parquet = "53"
 
-# Async runtime
-tokio = { version = "1", features = ["full"] }
+# Futures without a runtime: any executor can drive the queries
 futures = "0.3"
-async-trait = "0.1"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -44,6 +42,7 @@ rayon = "1.10"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["full"] }
 glob = "0.3"
 rayon = "1.10"
 clap = { version = "4", features = ["derive"] }

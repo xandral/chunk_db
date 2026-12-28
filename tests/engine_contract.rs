@@ -618,23 +618,28 @@ async fn automatic_compaction_uses_the_local_threshold_and_reports_retryable_err
             .unwrap();
     }
     // A long interval means explicit wakeups alone drive the test.
-    let handle = db.start_auto_compaction(
-        T,
-        AutoCompactionConfig {
-            max_patches_per_chunk: 2,
-            max_total_patches: 3,
-            check_interval: Duration::from_secs(3600),
-        },
-    );
+    let start = || {
+        db.start_auto_compaction(
+            T,
+            AutoCompactionConfig {
+                max_patches_per_chunk: 2,
+                max_total_patches: 3,
+                check_interval: Duration::from_secs(3600),
+            },
+        )
+    };
     let file = dir
         .path()
         .join(T)
         .join("chunks")
         .join(&db.live_chunk_files(T).unwrap()[0]);
     let backup = dir.path().join("held");
+    let handle = start();
     handle.trigger_now();
-    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    handle.shutdown().await;
     assert_eq!(db.patch_log().total_entries(), 4);
+    let handle = start();
     db.update_rows(T, &change).unwrap();
     std::fs::rename(&file, &backup).unwrap();
     handle.trigger_now();

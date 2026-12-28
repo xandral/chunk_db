@@ -1,7 +1,6 @@
 use arrow::array::RecordBatch;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::{HashRegistry, VersionCatalog};
@@ -13,6 +12,7 @@ use crate::storage::manifest::MANIFEST_FILE;
 use crate::storage::{
     create_dirs, read_format, sync_dir, write_format, ChunkCache, ChunkInfo, Manifest,
 };
+use crate::write::auto_compaction::{self, CompactionWorker};
 use crate::write::{AutoCompactionConfig, CompactionHandle};
 use crate::write::{BatchInserter, PatchLog, StreamConfig, StreamInserter};
 use crate::{ChunkDbError, Result};
@@ -73,6 +73,8 @@ pub struct ChunkDb {
     chunk_cache: Arc<ChunkCache>,
     /// Per-cell mutual exclusion between compaction and cell splits
     compaction_lock: Arc<CompactionLock>,
+    /// Background compactions, stopped when the database is dropped.
+    compactions: Mutex<Vec<CompactionWorker>>,
 }
 
 /// Build the per-table runtime state (hash registries, column mapper, level
@@ -188,6 +190,7 @@ impl ChunkDb {
             patch_log,
             chunk_cache,
             compaction_lock: Arc::new(CompactionLock::new()),
+            compactions: Mutex::default(),
         };
         db.recover_row_ids()?;
         db.patch_log.checkpoint()?;
@@ -539,61 +542,38 @@ impl ChunkDb {
         Ok(StreamInserter::new(user_schema, inserter, config))
     }
 
-    /// Start a background auto-compaction task for a table.
-    /// Returns a handle to control the compaction loop (trigger, shutdown).
+    /// Compact a table in the background when its pending changes reach a
+    /// threshold. Works without an async runtime. If it cannot start, the
+    /// handle is not running and `last_error` tells why.
+    ///
+    /// Closing the database stops it, after waiting for a compaction in
+    /// progress.
     pub fn start_auto_compaction(
         &self,
         table_name: &str,
         config: AutoCompactionConfig,
     ) -> CompactionHandle {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let trigger = Arc::new(tokio::sync::Notify::new());
-
-        let s = shutdown.clone();
-        let t = trigger.clone();
+        let inserter = match self.inserter(table_name) {
+            Ok(inserter) => inserter,
+            Err(error) => return CompactionHandle::failed(error.to_string()),
+        };
         let patch_log = self.patch_log.clone();
         let table = table_name.to_string();
-        let inserter = self.inserter(table_name);
-        let last_error = Arc::new(Mutex::new(None));
-        let status = last_error.clone();
-
-        let join_handle = tokio::spawn(async move {
-            let inserter = match inserter {
-                Ok(inserter) => Arc::new(inserter),
-                Err(error) => {
-                    *status.lock().unwrap() = Some(error.to_string());
-                    return;
-                }
-            };
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(config.check_interval) => {},
-                    _ = t.notified() => {},
-                }
-                if s.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (total, largest) = patch_log.table_counts(&table);
-                if total > 0
-                    && (total >= config.max_total_patches
-                        || largest >= config.max_patches_per_chunk)
-                {
-                    let worker = inserter.clone();
-                    let outcome = tokio::task::spawn_blocking(move || worker.compact()).await;
-                    let error = match outcome {
-                        Ok(Ok(_)) => None,
-                        Ok(Err(error)) => Some(error.to_string()),
-                        Err(error) => Some(error.to_string()),
-                    };
-                    if let Some(message) = &error {
-                        tracing::warn!(%table, %message, "automatic compaction failed");
-                    }
-                    *status.lock().unwrap() = error;
-                }
-            }
+        let started = auto_compaction::start(config.check_interval, move || {
+            let (total, largest) = patch_log.table_counts(&table);
+            config
+                .is_due(total, largest)
+                .then(|| inserter.compact().map(|_| ()))
         });
-
-        CompactionHandle::with_status(shutdown, trigger, join_handle, last_error)
+        match started {
+            Ok((handle, worker)) => {
+                let mut workers = self.compactions.lock().unwrap();
+                workers.retain(|worker| !worker.is_finished());
+                workers.push(worker);
+                handle
+            }
+            Err(error) => CompactionHandle::failed(error.to_string()),
+        }
     }
 }
 
