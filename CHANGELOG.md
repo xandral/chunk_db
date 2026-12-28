@@ -35,6 +35,8 @@ end of the process.
 
 - The log no longer grows without limit when a correction is never compacted.
 - An interrupted `create_table` can be repeated.
+- On Linux, opening a database right after closing it sometimes failed, because its
+  catalog stayed locked for a moment. Opening now waits, for five seconds at most.
 
 ### Changes to the API
 

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use crate::catalog::range_stats::RangeDimensionStats;
 use crate::config::table_config::TableConfig;
@@ -77,9 +78,31 @@ impl From<LegacyChunkCoordinate> for ChunkCoordinate {
     }
 }
 
+/// How long to wait for the lock of a catalog before reporting it as in use.
+const LOCK_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Closing sled does not wait for the threads that write and truncate its
+/// file. They keep it locked until they end, so a database that is opened
+/// again at once can still find the lock taken.
+fn open_sled(path: &Path, patience: Duration) -> sled::Result<Db> {
+    let start = Instant::now();
+    loop {
+        match sled::open(path) {
+            // The message is all that tells this error from the others.
+            Err(sled::Error::Io(error))
+                if error.to_string().starts_with("could not acquire lock")
+                    && start.elapsed() < patience =>
+            {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            opened => return opened,
+        }
+    }
+}
+
 impl VersionCatalog {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let db = sled::open(path)?;
+        let db = open_sled(path.as_ref(), LOCK_PATIENCE)?;
 
         let load = |key: &str, initial| -> Result<_> {
             let value = db
@@ -766,6 +789,28 @@ fn decode_version(bytes: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_waits_for_a_lock_about_to_be_released() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(VersionCatalog::open(dir.path()).unwrap());
+        let hold = || {
+            let file = std::fs::File::open(dir.path().join("db")).unwrap();
+            file.lock().unwrap();
+            file
+        };
+        let held = hold();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(held);
+            });
+            VersionCatalog::open(dir.path()).unwrap();
+        });
+        let _held = hold();
+        let error = open_sled(dir.path(), Duration::from_millis(20)).unwrap_err();
+        assert!(error.to_string().contains("could not acquire lock"), "{error}");
+    }
 
     #[test]
     fn legacy_coordinate_keys_are_read_and_migrated_on_write() {

@@ -309,8 +309,10 @@ starts when it leaves the manifest. Nothing is deleted until this is called.
 `ChunkDb::open` does this, in order:
 
 1. checks `FORMAT`. A database written by a newer library is refused;
-2. opens the catalog and loads the tables. If `FORMAT` is there and the catalog is
-   not, the copy is incomplete and is refused. The same holds for the log;
+2. opens the catalog and loads the tables. If the database is open elsewhere, or
+   has just been closed, the catalog is locked: it waits for five seconds at most.
+   If `FORMAT` is there and the catalog is not, the copy is incomplete and is
+   refused. The same holds for the log;
 3. checks that no two tables share a directory;
 4. reads the log and skips what the files already contain. A damaged record stops
    the opening and leaves the log untouched for diagnosis;
