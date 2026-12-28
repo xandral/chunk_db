@@ -138,11 +138,12 @@ impl PatchLog {
         wal.rewrite(live)
     }
 
-    /// Truncate the WAL when the in-memory log just became empty — the
-    /// common lifecycle end (compaction or split cleared everything).
-    fn truncate_if_empty(&self, wal: &mut PatchWal) -> crate::Result<()> {
-        if self.patches.read().unwrap().is_empty() {
-            wal.rewrite(std::iter::empty())?;
+    /// Drop the records that are no longer pending: at once when nothing is
+    /// left, otherwise when the file has doubled. Without the second case one
+    /// change that is never compacted would keep the log of all later ones.
+    fn reclaim(&self, wal: &mut PatchWal) -> crate::Result<()> {
+        if self.patches.read().unwrap().is_empty() || wal.has_doubled() {
+            self.rewrite(wal)?;
         }
         Ok(())
     }
@@ -195,7 +196,7 @@ impl PatchLog {
     /// to replay: recovery skips what the catalog has already retired.
     pub(crate) fn trim(&self) {
         if let Some(mut wal) = self.lock_wal() {
-            if let Err(error) = self.truncate_if_empty(&mut wal) {
+            if let Err(error) = self.reclaim(&mut wal) {
                 tracing::warn!(%error, "WAL checkpoint deferred after publishing files");
             }
         }
@@ -303,7 +304,7 @@ impl PatchLog {
         }
         let removed = self.patches.write().unwrap().remove(chunk_key);
         if let Some(wal) = &mut wal {
-            self.truncate_if_empty(wal)?;
+            self.reclaim(wal)?;
         }
         Ok(removed.unwrap_or_default())
     }
@@ -318,7 +319,7 @@ impl PatchLog {
         }
         self.retire(&[(chunk_key.to_vec(), max_tx)]);
         if let Some(wal) = &mut wal {
-            self.truncate_if_empty(wal)?;
+            self.reclaim(wal)?;
         }
         Ok(())
     }

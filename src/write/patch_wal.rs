@@ -19,12 +19,16 @@ use super::patch_log::{PatchEntry, PatchOp};
 use crate::{ChunkDbError, Result};
 
 const MAGIC: [u8; 4] = *b"CPW2";
+const FRAME_HEADER: usize = 20;
 const KIND_DELETE: u8 = 0;
 const KIND_UPDATE: u8 = 1;
 const KIND_INSERT: u8 = 2;
 const KIND_CLEAR: u8 = 3;
 const KIND_CLEAR_UP_TO: u8 = 4;
 const KIND_BATCH: u8 = 5;
+
+/// Below this size dead records are cheaper to keep than to remove.
+const MIN_REWRITE: u64 = 4 << 20;
 
 pub(crate) enum WalRecord {
     Patch { key: Vec<u8>, entry: PatchEntry },
@@ -36,6 +40,9 @@ pub(crate) struct PatchWal {
     file: File,
     path: PathBuf,
     failed: bool,
+    /// Current length, and the length right after the last rewrite.
+    len: u64,
+    rewritten: u64,
     // Checkpointing replaces the data file. Keep the lock on a stable sibling
     // until the last owner of this WAL (including cloned PatchLogs) goes away.
     _lock: File,
@@ -69,12 +76,15 @@ impl PatchWal {
             std::fs::TryLockError::Error(error) => error,
         })?;
         let file = OpenOptions::new().create(create).append(true).open(&path)?;
-        let records = replay(&std::fs::read(&path)?)?;
+        let bytes = std::fs::read(&path)?;
+        let records = replay(&bytes)?;
         Ok((
             Self {
                 file,
                 path,
                 failed: false,
+                len: bytes.len() as u64,
+                rewritten: 0,
                 _lock: lock,
             },
             records,
@@ -115,8 +125,16 @@ impl PatchWal {
                 .set_len(offset)
                 .and_then(|_| self.file.sync_all())
                 .is_err();
+        } else {
+            self.len = offset + FRAME_HEADER as u64 + payload.len() as u64;
         }
         write
+    }
+
+    /// True once the file has doubled since its last rewrite. Rewriting only
+    /// then copies, over time, at most as many bytes as were appended.
+    pub fn has_doubled(&self) -> bool {
+        self.len >= (2 * self.rewritten).max(MIN_REWRITE)
     }
 
     /// The replacement is synced once, then atomically installed. Keep the
@@ -140,8 +158,10 @@ impl PatchWal {
         }
         tmp.sync_all()?;
         let active = OpenOptions::new().append(true).open(&tmp_path)?;
+        let len = active.metadata()?.len();
         std::fs::rename(&tmp_path, &self.path)?;
         self.file = active;
+        (self.len, self.rewritten) = (len, len);
         let parent = self
             .path
             .parent()
@@ -157,7 +177,7 @@ fn length(n: usize) -> Result<u32> {
 
 fn write_frame(file: &mut File, payload: &[u8]) -> Result<()> {
     let len = length(payload.len())?;
-    let mut header = [0; 20];
+    let mut header = [0; FRAME_HEADER];
     header[..4].copy_from_slice(&MAGIC);
     header[4..12].copy_from_slice(&xxh3_64(payload).to_le_bytes());
     header[12..16].copy_from_slice(&len.to_le_bytes());
