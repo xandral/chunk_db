@@ -1,173 +1,154 @@
-# ChunkDB Benchmarks
+# Benchmarks
 
-Benchmark infrastructure for evaluating ChunkDB's performance across different configurations and workloads. All benchmark runners, plotters, and analysis guides live in this directory; the Rust benchmark examples themselves are in `../examples/` (Cargo convention).
+[Results](#results) · [Repeat them](#repeat-them) ·
+[Add SQLite and PostgreSQL](#add-sqlite-and-postgresql) ·
+[Try different grids](#try-different-grids)
 
-## Available Benchmarks
+## Results
 
-| Benchmark | What it tests | Runner script |
-|---|---|---|
-| **Persistent database & HTAP comparison** | ChunkDB fixed and adaptive, DuckDB, SQLite and PostgreSQL on the same UCI traces. Scheduled reads and writes, committed versions, queueing, restart and space. | [Run or verify](comparison/README.md) · [Results and limits](../docs/confronto-htap-2026-12-23.md) |
-| **Parametric sweep** | 1000 combinations of `chunk_rows`, `hash_buckets`, `range_dim_size` on a 1M-row dataset | `run_parametric.sh` |
-| **Column scaling** | Performance vs number of columns selected (1 to 127), with 128 columns in 4 groups | `run_scaling.sh` |
-| **Column groups** | Parametric sweep on a wide (128-col, 4-group) table to measure vertical join overhead | `run_colgroups.sh` |
-| **Decisive layout test** | Fixed vs adaptive grid vs sorted Parquet under uniform/Zipf data and ordered/UUID IDs | Run directly (see below) |
-| **Hybrid grid** | Dense arrays, local B-trees, sorted offsets and bitmap rank on identical coordinates, with early vs late conversion for writes | [Method and measurements](../docs/hybrid-grid.md) |
-| **Telemetry replay** | Compact vs temporarily dense blocks under the same memory budget, using real hydraulic sensor measurements | [Method and measurements](../docs/telemetry-replay.md) |
-| **Telemetry history** | Alarm windows on the compact grid, indexed binary files, native DuckDB and Parquet | [Method and measurements](../docs/telemetry-history.md) |
-| **HTAP** | Concurrent updates and scans, isolation across rectangles, compaction, direct grid with a WAL and a DuckDB control | [Method and measurements](../docs/htap.md) |
-| **ChunkDB vs DuckDB** | Head-to-head comparison across 8 query patterns with configurable parameters | Run directly (see below) |
+Measured on 28 December 2026 on a Mac laptop: two threads, data already in memory,
+every commit synced to the disk, DuckDB 2.0.1. The data are the readings of 17
+sensors of a [hydraulic test rig](https://doi.org/10.24432/C5CW21), repeated until
+the archive is large enough. "Before" is the code that preceded release 0.6.
 
-## Quick Start
+### An archive of 25.2 million rows
 
-### Parametric benchmark (recommended first run)
+Medians. A range covers repeated runs.
 
-```bash
-cd benchmarks
-./run_parametric.sh quick     # ~10 min, 27 configs
-./run_parametric.sh full      # ~4-8 hours, 1000 configs
+| | Before | ChunkDB 0.6 | DuckDB |
+|---|---:|---:|---:|
+| Size on disk | 377 MiB | **53 MiB** | 144 MiB |
+| Add 73 measurements | 13.0 ms | **5.0 ms** | 6.9 ms |
+| Correct one measurement | 18.0 ms | 7.0 ms | **4.0 ms** |
+| Read 10 seconds of all sensors | 1.6 ms | 0.8–1.0 ms | **0.6 ms** |
+| The same with pending corrections | 28.9 ms | 1.1–1.2 ms | **0.6–0.7 ms** |
+| Read 1 hour of one sensor | 76 ms | 38–40 ms | **6.1 ms** |
+| Sum everything | 292 ms | 154–174 ms | **6.0–6.5 ms** |
+| Import | 17.6 s | 15–16 s | **3.3 s** |
+
+### Recording, correcting and reading together
+
+One million rows. For 30 seconds a program records measurements and corrects the
+latest ones, while others read 40 times per second. Times include the wait in the
+queue. The ranges go from the best to the worst trial.
+
+| | Before | ChunkDB 0.6 | DuckDB |
+|---|---:|---:|---:|
+| 95% of the reads end within | 67–74 ms | 13–19 ms | 12–16 ms |
+| Reads slower than 50 ms | 10–11% | 0–0.9% | 0.1–1.3% |
+| Correction, median | 85–91 ms | 10–15 ms | 12–17 ms |
+
+### How to read them
+
+- **DuckDB reads faster**, above all long periods. Its totals are 25 times faster.
+- **The size depends on the data.** These sensors have few distinct values, which
+  compress well. One million rows take 2.4 MiB, against 6.3 of DuckDB.
+- **A primary key makes a DuckDB file much larger**: 42 MiB for the same million
+  rows, nearly all of it index. The first table has no key. The second has one,
+  and gives the same times without it.
+- **Not measured:** archives larger than memory, more than 25 million rows, runs
+  of several days, other machines.
+
+## Repeat them
+
+You need Rust, Python 3.11 or later, and about 2 GB of disk. Run everything from
+the root of the repository, in the same shell. This prepares the programs and the
+data:
+
+```sh
+d=$(mktemp -d)
+python3 -m venv "$d/venv"
+"$d/venv/bin/pip" install duckdb==2.0.1 pyarrow
+export RAYON_NUM_THREADS=2
+cargo build --locked --release --example comparison --example archive_scale
+curl -fL 'https://archive.ics.uci.edu/static/public/447/condition+monitoring+of+hydraulic+systems.zip' -o "$d/uci.zip"
+"$d/venv/bin/python" benchmarks/comparison/run.py prepare "$d/uci.zip" "$d/input"
 ```
 
-Generates heatmaps, 3D surfaces, parameter effect plots, and a statistical report in a timestamped output directory.
+**The archive of 25.2 million rows** is made of 24 copies of the input:
 
-### Column scaling benchmark
-
-```bash
-cd benchmarks
-./run_scaling.sh quick        # ~20 min
-./run_scaling.sh full         # ~8-16 hours
+```sh
+target/release/examples/archive_scale "$d/input/24-base.csv" "$d/chunkdb" 24
+"$d/venv/bin/python" benchmarks/comparison/scale.py "$d/input/24-base.csv" "$d/duckdb" 24
 ```
 
-Measures how query time scales with the number of projected columns (1, 3, 7, 15, 31, 63, 127).
+**Recording, correcting and reading** takes about nine minutes, and compares SQLite
+and the adaptive grid too. On Linux the library is `libcomparison.so`:
 
-### ChunkDB vs DuckDB benchmark
-
-This benchmark is run directly via `cargo run` from the project root:
-
-```bash
-# Default: 1M rows, 20 columns, 100 sensors, 10 hash buckets
-cargo run --release --features duckdb-benchmark --example chunkdb_vs_duckdb_benchmark
-
-# Customized run
-cargo run --release --features duckdb-benchmark --example chunkdb_vs_duckdb_benchmark -- \
-  -r 200000 -c 30 -s 50 --chunk-rows 5000 --hash-buckets 10 \
-  --column-groups -b 5 -w 2
+```sh
+"$d/venv/bin/python" benchmarks/comparison/live.py --work "$d" --data "$d/input" \
+    --library target/release/examples/libcomparison.dylib --output "$d/live"
 ```
 
-#### Parameter reference
+The table above comes from its `immediate` mode, with one difference. The program
+leaves DuckDB in its default sync mode, which on macOS is less strict. For the
+table it was `FULL`, which `comparison/scale.py` shows how to set.
 
-| Flag | Long form | Default | Description |
-|---|---|---|---|
-| `-r` | `--num-rows` | 1000000 | Total rows to insert |
-| `-c` | `--num-columns` | 20 | Number of value columns |
-| `-s` | `--num-sensors` | 100 | Number of distinct sensors (hash cardinality) |
-| | `--chunk-rows` | 50000 | Rows per chunk (row bucket size) |
-| | `--hash-buckets` | 10 | Number of hash buckets for sensor_id |
-| | `--column-groups` | off | Enable 3 column groups |
-| `-b` | `--benchmark-runs` | 10 | Number of timed runs per query |
-| `-w` | `--warmup-runs` | 3 | Warmup runs (not counted) |
+**Abrupt exits.** This ends a process right after a confirmed write, reopens the
+database and compares every row:
 
-The benchmark runs 8 query patterns (full scan, single sensor, time ranges, combined filters, OR conditions, projections) and prints a comparison table.
-
-### Decisive layout benchmark
-
-This is the short, reproducible gate for the storage hypothesis. It validates
-query results and records file counts, small-unit ratio, live/orphan bytes,
-candidate compressed bytes, and warm latency.
-
-```bash
-cargo run --release --example decisive_layout_benchmark -- \
-  --profile quick --output benchmarks/results/decisive_quick_phase3.csv
-cargo run --release --example decisive_layout_benchmark -- \
-  --profile full --output benchmarks/results/decisive_full_phase3.csv
+```sh
+"$d/venv/bin/python" benchmarks/comparison/recovery.py --work "$d" --data "$d/input" \
+    --library target/release/examples/libcomparison.dylib --output "$d/recovery.csv"
 ```
 
-Each run produces 60 validated measurements (two distributions × two ID modes
-× three layouts × five queries). Generated CSV files under
-`benchmarks/results/` are intentionally ignored by Git; the runner exits on
-any result-count mismatch. The design, recorded results and go/no-go criteria are in
-[`docs/decisive-tests-and-verdict.md`](../docs/decisive-tests-and-verdict.md).
+The data are by N. Helwig, E. Pignanelli and A. Schütze, *Condition Monitoring of
+Hydraulic Systems*, UCI,
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Delays, alarms and
+corrections are simulated.
 
-## File Index
+## Add SQLite and PostgreSQL
 
-```
-benchmarks/
-  README.md                  This file
-  INTERPRETING_RESULTS.md    How to read the generated plots and reports
-  run_parametric.sh          Runner for parametric_benchmark example
-  run_scaling.sh             Runner for column_scaling_benchmark example
-  run_colgroups.sh           Runner for parametric_benchmark_colgroups example
-  plot_benchmark.py          Plotter for parametric/colgroups results
-  plot_scaling.py            Plotter for column-scaling results
+`comparison/run.py` sends the same requests to ChunkDB with a fixed and an adaptive
+grid, DuckDB, SQLite and PostgreSQL. Every answer is checked against a model of
+the data. A quick trial without a server takes less than a minute:
+
+```sh
+"$d/venv/bin/python" benchmarks/comparison/run.py run --work "$d" --data "$d/input" \
+    --output "$d/quick" --smoke --rounds 1 --sizes 4 --engines fixed adaptive duckdb sqlite
+"$d/venv/bin/python" benchmarks/comparison/summarize.py "$d/quick-tables" --pack "$d/quick"
 ```
 
-## How the Runners Work
+For the complete comparison install PostgreSQL, so that `initdb` and `pg_ctl` are
+available, and use a server of its own:
 
-Each `run_*.sh` script:
-
-1. Creates a Python venv in the output directory
-2. Installs `pandas`, `matplotlib`, `seaborn`, `numpy`
-3. Compiles the Rust example in release mode
-4. Runs the benchmark, capturing output to a log file
-5. Generates plots from the CSV results
-6. Writes a summary `README.txt` in the output directory
-
-In `quick` mode the scripts patch the Rust source to reduce the parameter grid from 1000 to 27 configurations, then restore the original file on exit.
-
-## Interpreting Results
-
-See [INTERPRETING_RESULTS.md](INTERPRETING_RESULTS.md) for a detailed guide on reading heatmaps, 3D surfaces, parameter effect plots, and distribution histograms.
-
-## Example Results: 2M rows, 50 columns, 200 sensors
-
-> **Note**: These results were collected on a single machine (Linux, NVMe SSD) and should be considered indicative, not definitive. Performance varies with hardware, OS caching, and data distribution. The comparison against DuckDB is intended to provide a familiar reference point, not to claim superiority — DuckDB is a mature, production-grade engine with years of optimization, while ChunkDB is an experimental AI-assisted prototype.
->
-> **Known benchmark gaps**: The current benchmarks use uniform data distributions and do not systematically vary bucket skew, selectivity curves, or data correlation patterns. They are designed to show that the approach *can* be competitive on selective, multi-dimensional queries — not to provide a comprehensive performance characterization.
-
-Run command:
-
-```bash
-cargo run --release --features duckdb-benchmark --example chunkdb_vs_duckdb_benchmark -- \
-  --num-rows 2000000 --num-columns 50 --num-sensors 200 \
-  --hash-buckets 20 --chunk-rows 50000 --column-groups \
-  -b 10 -w 3
+```sh
+"$d/venv/bin/pip" install 'psycopg[binary]==3.3.10'
+initdb -D "$d/cluster" --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject
+pg_ctl -D "$d/cluster" -l "$d/pg.log" -w start \
+    -o "-c listen_addresses='' -c unix_socket_directories=$d -p 58963 -c shared_buffers=256MB -c max_parallel_workers_per_gather=1"
+"$d/venv/bin/python" benchmarks/comparison/run.py run --work "$d" --data "$d/input" \
+    --socket "$d" --output "$d/full"
+"$d/venv/bin/python" benchmarks/comparison/summarize.py "$d/tables" --pack "$d/full"
+pg_ctl -D "$d/cluster" -m fast -w stop
 ```
 
-### Summary table
+The results have Italian names:
 
-*DuckDB-Native = DuckDB's proprietary columnar format; DuckDB-Parquet = DuckDB reading standard Parquet files.*
+| File | Content |
+|---|---|
+| `latenze.csv` | percentiles of every operation |
+| `carico.csv` | how many requests each client completed, and its delay at the end |
+| `costi.csv` | import, compaction, reopening and size |
+| `richieste.csv.gz` | every request: when it was due, started and ended, in nanoseconds |
+| `esecuzioni.json` | versions, checksums and the outcome of the checks |
 
-```
-Query                                       ChunkDB   Duck-Natv Duck-Parq    vs Natv   vs Parq
------------------------------------------------------------------------------------------------
-SELECT * WHERE sensor = X                    96.64ms     15.59ms    153.53ms    -6.2x       1.6x
-SELECT value1 WHERE sensor = X               30.47ms      3.25ms      7.44ms    -9.4x      -4.1x
-SELECT * WHERE ts BETWEEN (1%)               26.71ms     17.18ms    163.22ms    -1.6x       6.1x
-SELECT * WHERE ts BETWEEN (10%)             259.24ms     61.41ms    158.75ms    -4.2x      -1.6x
-SELECT * WHERE sensor AND ts (1%)             3.63ms      6.63ms    150.70ms     1.8x      41.5x
-SELECT * WHERE sensor OR sensor             193.96ms     13.73ms    161.02ms   -14.1x      -1.2x
-SELECT value1 (full scan)                    73.68ms      4.61ms      8.66ms   -16.0x      -8.5x
-SELECT * (full scan)                       2042.04ms    245.27ms    418.41ms    -8.3x      -4.9x
-```
+`comparison/writers.py` has the same options as `live.py` and measures one or four
+threads that write while another reads.
 
-### Observations
+## Try different grids
 
-- **Combined filter (hash + range, 1% selectivity)**: ChunkDB 3.63ms vs DuckDB-Parquet 150.70ms (**41.5x**) vs DuckDB-Native 6.63ms (**1.8x**). This is the scenario where multi-dimensional pruning has the largest effect — the query touches only a handful of chunks out of hundreds. ChunkDB is faster than DuckDB's native format on this pattern, suggesting that chunk-level pruning can outperform brute-force columnar scans even against a proprietary columnar representation.
-- **Time range (1% selectivity)**: ChunkDB 26.71ms vs DuckDB-Parquet 163.22ms (**6.1x**). Row-bucket pruning appears effective here, though the gap narrows at 10% selectivity (259ms vs 158ms, **-1.6x**).
-- **Hash filter (SELECT *)**: ChunkDB 96.64ms vs DuckDB-Parquet 153.53ms (**1.6x**). Hash bucketing avoids reading 19/20 partitions, but materializing all 50 columns still dominates. DuckDB-Native (15.59ms) is significantly faster, indicating that file I/O — not computation — is ChunkDB's bottleneck here.
-- **Column projection (1 col, hash filter)**: ChunkDB 30.47ms vs DuckDB-Parquet 7.44ms (**-4.1x**). Despite column groups reducing I/O, DuckDB's Parquet reader is more efficient for single-column reads from a single file.
-- **Full scans**: DuckDB is substantially faster (4.9x on SELECT *, 8.5x on single-column scan). ChunkDB's many-small-files layout incurs per-file opening overhead that penalizes sequential access patterns. This is a known structural limitation (see main README, "small files problem").
-- **OR conditions**: ChunkDB 193.96ms vs DuckDB-Parquet 161.02ms (**-1.2x**). The current OR implementation executes separate scans and deduplicates post-read, which is suboptimal.
+These programs use invented data and compare grids with each other:
 
-### Where does multi-dimensional pruning help?
+| Command | What it compares |
+|---|---|
+| `benchmarks/run_parametric.sh quick` | 27 combinations of row buckets, groups and time windows. `full` tries 1,000 and takes hours |
+| `benchmarks/run_scaling.sh quick` | the number of columns read, from 1 to 127 of 128 |
+| `cargo run --release --example decisive_layout_benchmark -- --profile quick --output layout.csv` | fixed grid, adaptive grid and a single sorted file |
+| `cargo run --release --features duckdb-benchmark --example chunkdb_vs_duckdb_benchmark` | eight queries against DuckDB. `-- -h` lists the options. The first build compiles DuckDB and is slow |
 
-The results suggest that ChunkDB's approach may be most effective for **highly selective queries** that combine multiple dimensions (hash + range + row bucket), allowing the engine to skip most chunks at the metadata level. The 41.5x ratio on the combined filter query illustrates this: when pruning eliminates >99% of I/O, the per-file overhead becomes negligible relative to the data avoided. Notably, ChunkDB beats DuckDB's native format on this pattern (3.63ms vs 6.63ms), suggesting that intelligent data layout can compensate for the overhead of a proprietary columnar representation.
+The scripts write a report with charts in a new directory. `quick` takes 10–20
+minutes and needs GNU `sed`, so it runs on Linux.
 
-### Where does it fall short?
-
-For **full scans** and **low-selectivity queries**, the many-small-files layout
-is a significant disadvantage. DuckDB's sequential scan path, vectorized
-execution, and optimized representation are better suited to these workloads.
-The Phase 3 decisive test confirms that adaptive splitting helps overloaded
-cells but cannot pack unrelated, underfilled base cells. The next relevant
-experiment is therefore logical-cell to physical-segment packing, not another
-split threshold.
+The other Python files here belong to the
+[experiments](../examples/README.md#experiments).

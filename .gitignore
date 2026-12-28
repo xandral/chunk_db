@@ -16,6 +16,9 @@ venv/
 __pycache__/
 *.pyc
 
+# Written by `cargo run --example quickstart`
+/db/
+
 # Benchmark output
 benchmark_results.csv
 benchmark_summary.txt

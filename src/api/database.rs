@@ -625,6 +625,8 @@ impl TableBuilder {
         }
     }
 
+    /// `data_type` is `Int8` to `Int64`, `UInt8` to `UInt64`, `Float32`,
+    /// `Float64`, `Utf8`, `Bool`, `Date32` or `Timestamp`, in microseconds.
     pub fn add_column(mut self, name: &str, data_type: &str, nullable: bool) -> Self {
         self.columns.push(crate::config::table_config::ColumnConfig {
             name: name.to_string(),
@@ -635,6 +637,10 @@ impl TableBuilder {
         self
     }
 
+    /// Add a column that identifies the rows, alone or with the other primary
+    /// keys. One integer column is used as in
+    /// [`Self::with_primary_key_as_row_id`], anything else as in
+    /// [`Self::with_composite_key_as_row_id`].
     pub fn add_primary_key(mut self, name: &str, data_type: &str) -> Self {
         self.columns.push(crate::config::table_config::ColumnConfig {
             name: name.to_string(),
@@ -645,6 +651,8 @@ impl TableBuilder {
         self
     }
 
+    /// Start a new file every `rows` consecutive row identifiers, 100,000 by
+    /// default. With hashed identifiers use `u64::MAX`.
     pub fn chunk_rows(mut self, rows: u64) -> Self {
         self.partitioning.chunk_rows = rows;
         self
@@ -657,6 +665,9 @@ impl TableBuilder {
         self
     }
 
+    /// Keep every interval of an `Int64` or `Timestamp` column in files of its
+    /// own. `chunk_size` is in the unit of the column, except for `Timestamp`,
+    /// where it is in seconds.
     pub fn add_range_dimension(mut self, column: &str, chunk_size: u64) -> Self {
         self.partitioning.range_dimensions.push(
             crate::config::table_config::RangeDimensionConfig {
@@ -667,6 +678,8 @@ impl TableBuilder {
         self
     }
 
+    /// Divide the rows into `num_buckets` groups by the hash of a column. Rows
+    /// with the same value are always in the same group.
     pub fn add_hash_dimension(mut self, column: &str, num_buckets: u64) -> Self {
         self.partitioning.hash_dimensions.push(
             crate::config::table_config::HashDimensionConfig {
@@ -678,6 +691,8 @@ impl TableBuilder {
         self
     }
 
+    /// Keep these columns in files of their own. The columns that no group
+    /// mentions form one more group.
     pub fn add_column_group(mut self, columns: Vec<&str>) -> Self {
         self.partitioning.column_groups.push(
             columns.into_iter().map(String::from).collect()
@@ -685,16 +700,25 @@ impl TableBuilder {
         self
     }
 
+    /// Number the rows. This is the default without primary keys.
     pub fn with_snowflake_id(mut self) -> Self {
         self.row_id_strategy = Some(crate::config::table_config::RowIdStrategy::Snowflake);
         self
     }
 
+    /// Identify the rows by a column that is unique in the table: by its value
+    /// if it is an integer, by its hash if it is a text.
+    ///
+    /// With a text also set `chunk_rows(u64::MAX)`. Hashes are spread over all
+    /// the 64-bit numbers, and with the default nearly every row would get a
+    /// file of its own.
     pub fn with_primary_key_as_row_id(mut self, column: &str) -> Self {
         self.row_id_strategy = Some(crate::config::table_config::RowIdStrategy::SingleColumn(column.to_string()));
         self
     }
 
+    /// Identify the rows by the hash of columns that are unique together. Also
+    /// set `chunk_rows(u64::MAX)`, see [`Self::with_primary_key_as_row_id`].
     pub fn with_composite_key_as_row_id(mut self, columns: Vec<&str>) -> Self {
         self.row_id_strategy = Some(crate::config::table_config::RowIdStrategy::CompositeHash(
             columns.into_iter().map(String::from).collect()
