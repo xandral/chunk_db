@@ -1,4 +1,4 @@
-"""Generate data or run isolated trials. See benchmarks/comparison/README.md."""
+"""Generate data or run isolated trials. See benchmarks/README.md."""
 import argparse
 import datetime
 import json

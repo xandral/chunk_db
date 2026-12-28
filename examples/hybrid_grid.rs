@@ -1,5 +1,5 @@
 //! Single-threaded, in-memory test of coordinate addressing and local occupancy.
-//! See docs/hybrid-grid.md for the workload, controls and limitations.
+//! See examples/README.md for the conclusion.
 #[path = "hybrid_grid/grid.rs"]
 mod grid;
 #[path = "hybrid_grid/memory.rs"]

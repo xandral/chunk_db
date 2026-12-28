@@ -1,4 +1,4 @@
-//! Small, independent probes for the read and recovery contract in docs/htap-review.md.
+//! Small, independent probes: are reads right after writes, compaction and an abrupt exit?
 //! All files belong to fresh temporary databases. No UCI input is needed.
 //! Pass --strict to fail on a partial batch, an invalid restart or any read mismatch.
 use arrow::array::{Int64Array, UInt64Array};

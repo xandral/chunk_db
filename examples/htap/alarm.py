@@ -49,7 +49,7 @@ def run(folder, db_path, show_diff=False):
         try:
             from _duckdb import connect
         except ImportError as exc:
-            raise SystemExit("This example needs DuckDB. See docs/htap-review.md.") from exc
+            raise SystemExit("This example needs DuckDB: pip install duckdb==2.0.1") from exc
 
     # Build the reference independently of the SQL queries.
     base = read(folder / "base.csv")

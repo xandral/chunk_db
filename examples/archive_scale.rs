@@ -1,6 +1,6 @@
 //! Latency on a larger archive: copies of the 24-cycle trace, one after the
 //! other in time. `benchmarks/comparison/scale.py` runs the same operations on
-//! DuckDB, and its README explains how to prepare the input.
+//! DuckDB, and benchmarks/README.md explains how to prepare the input.
 //!
 //! cargo run --release --example archive_scale -- 24-base.csv WORK_DIR COPIES
 

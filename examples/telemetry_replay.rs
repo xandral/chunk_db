@@ -1,4 +1,4 @@
-//! Replay UCI hydraulic cycles with a fixed storage heap budget. See docs/telemetry-replay.md.
+//! Replay UCI hydraulic cycles with a fixed storage heap budget. See examples/README.md.
 use clap::Parser;
 use std::io::{BufWriter, Read, Seek, Write};
 use std::path::PathBuf;
