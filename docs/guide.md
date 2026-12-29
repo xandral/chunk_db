@@ -349,6 +349,7 @@ the database again.
 | `nearly every row … would have its own file` | the key is a text or several columns, and `chunk_rows` is small | leave `chunk_rows` out |
 | `table directory already in use` | there is already a folder with the name of the new table | use another name |
 | `Incomplete database` | a part is missing, damaged, or of another moment. The error tells which | restore the whole copy, or see [below](#a-part-of-the-database-is-missing) |
+| `corrupt WAL frame` | the log is damaged, for example by a failing disk | as above. The opening has left the log as it was |
 | `the database uses format` | a newer version of the library wrote it | use that version |
 | `update moves __row_id`, `insert moves __row_id` | the new values belong to the file of another period or group | delete the row and save it again |
 | `would replace an existing ID`, `duplicate ID in hot buffer`, `duplicate __row_id` | the key is already there, or twice in the same call | give each key once, and use `insert` to replace a row |

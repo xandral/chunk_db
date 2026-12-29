@@ -10,8 +10,9 @@ crates.io yet, and `Cargo.toml` still says 0.1.0.
    it also checks all the generated identifiers, and can take longer.
 3. Call `compact` once on every table. The files of an older version can hold a part of a
    correction, and this completes it.
-4. Do not open it with an older version again: it would fail, or find no tables. To go
-   back, use the copy.
+4. Do not open it with an older version again. Release 0.6.0 refuses it, but the earlier
+   ones find empty tables, and their `collect_garbage` would delete the files. To go back,
+   use the copy.
 
 Two kinds of tables need attention:
 

@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import time
+from bisect import bisect_left
 
 import duckdb
 import pyarrow as pa
@@ -31,16 +32,17 @@ def measure(name, times, operation):
     print(f"  {name:32s} p50 {ms[0]:8.2f} ms  p95 {ms[1]:8.2f} ms")
 
 
-def expected(trace, corrected, start, end, sensor):
-    """What a window must return: the rows of the trace, moved to their copy and corrected."""
+def expected(trace, ticks, corrected, start, end, sensor):
+    """What a window must return: the rows of the trace, moved to their copy and corrected.
+
+    It touches only those rows, to leave the caches of the processor as they are."""
     copies = []
     for copy in range(start // SPAN, (end - 1) // SPAN + 1):
-        moved = pa.table([pc.add(trace["id"], copy * SPAN * 32), trace["sensor"],
-                          pc.add(trace["tick"], copy * SPAN), trace["v"]], NAMES)
-        inside = pc.and_(pc.greater_equal(moved["tick"], start), pc.less(moved["tick"], end))
-        if sensor is not None:
-            inside = pc.and_(inside, pc.equal(moved["sensor"], sensor))
-        copies.append(moved.filter(inside))
+        first, last = (bisect_left(ticks, tick - copy * SPAN) for tick in (start, end))
+        part = trace.slice(first, last - first)
+        moved = pa.table([pc.add(part["id"], copy * SPAN * 32), part["sensor"],
+                          pc.add(part["tick"], copy * SPAN), part["v"]], NAMES)
+        copies.append(moved if sensor is None else moved.filter(pc.equal(moved["sensor"], sensor)))
     rows = pa.concat_tables(copies)
     changed = pc.is_in(rows["id"], pa.array(sorted(corrected), pa.int64()))
     return rows.set_column(3, "v", pc.add(rows["v"], changed.cast(pa.int64())))
@@ -60,6 +62,7 @@ def main():
     with open(source) as file:
         rows = [tuple(map(int, row)) for row in csv.reader(file)]
     trace = pa.table([pa.array(column, pa.int64()) for column in zip(*rows)], NAMES)
+    trace_ticks = [row[2] for row in rows]  # in order
     total_v = sum(row[3] for row in rows) * copies
     corrected = set()
 
@@ -87,7 +90,7 @@ def main():
         elapsed = timed(lambda: found.append(db.sql(query).to_arrow_table()))
         # The corrections are in the log of ChunkDB, not yet in its files.
         changes = corrected if table == "samples" else ()
-        rows = expected(trace, changes, start, start + ticks, sensor)
+        rows = expected(trace, trace_ticks, changes, start, start + ticks, sensor)
         assert found[0].sort_by("id").equals(rows), f"wrong rows from tick {start}"
         return elapsed
 

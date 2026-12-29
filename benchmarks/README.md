@@ -13,26 +13,27 @@ faster on short periods, DuckDB on totals.
 
 ## Results
 
-Measured on 28 December 2026 on a Mac laptop: two threads, data already in memory,
+Measured on 29 December 2026 on a Mac laptop: two threads, data already in memory,
 every commit synced to the disk, DuckDB 2.0.1. The data are the readings of 17
 sensors of a [hydraulic test rig](https://doi.org/10.24432/C5CW21), repeated until
-the archive is large enough. "Before" is the code that preceded release 0.6.
+the archive is large enough. "Before" is the code that preceded release 0.6, measured
+the day before.
 
 ### An archive of 25.2 million rows
 
-Medians. A range covers repeated runs. The size counts the data files: the catalog and
-the log add less than 1 MiB.
+Medians. A range covers repeated runs. The size counts everything, also the catalog and
+the log. The programs compare every answer with the original data, row by row.
 
-| | Before | ChunkDB 0.6 | DuckDB |
+| | Before | ChunkDB 0.6.1 | DuckDB |
 |---|---:|---:|---:|
 | Size on disk | 377 MiB | **53 MiB** | 144 MiB |
 | Add 73 measurements | 13.0 ms | **5.0 ms** | 6.9 ms |
-| Correct one measurement | 18.0 ms | 7.0 ms | **4.0 ms** |
-| Read 10 seconds of all sensors | 1.6 ms | 0.8–1.0 ms | **0.6–0.8 ms** |
-| The same with pending corrections | 28.9 ms | 1.0–1.2 ms | **0.6–0.9 ms** |
-| Read 1 hour of one sensor | 76 ms | 38–41 ms | **6.1–6.7 ms** |
-| Sum everything | 292 ms | 154–174 ms | **6.0–6.8 ms** |
-| Import | 17.6 s | 15–16 s | **3.4 s** |
+| Correct one measurement | 18.0 ms | 7.0 ms | **4.1–4.3 ms** |
+| Read 10 seconds of all sensors | 1.6 ms | 0.8–0.9 ms | **0.6 ms** |
+| The same with pending corrections | 28.9 ms | 1.0–1.1 ms | **0.7 ms** |
+| Read 1 hour of one sensor | 76 ms | 38–39 ms | **6.3–6.4 ms** |
+| Sum everything | 292 ms | 157–177 ms | **6.2–6.6 ms** |
+| Import | 17.6 s | 14 s | **3.4 s** |
 
 ### DuckDB on the files of ChunkDB
 
@@ -40,9 +41,9 @@ The same archive, when DuckDB reads the Parquet files of ChunkDB instead of its 
 
 | | ChunkDB | DuckDB |
 |---|---:|---:|
-| Read 10 seconds of all sensors | **0.8–1.0 ms** | 41 ms |
-| Read 1 hour of one sensor | **38–41 ms** | 60–64 ms |
-| Sum everything | 154–174 ms | **65 ms** |
+| Read 10 seconds of all sensors | **0.8–0.9 ms** | 41 ms |
+| Read 1 hour of one sensor | **38–39 ms** | 60–61 ms |
+| Sum everything | 157–177 ms | **65–66 ms** |
 
 For a short period DuckDB looks into all the 159 files, while ChunkDB already knows which
 ones to open.
@@ -53,11 +54,11 @@ One million rows. For 30 seconds a program records measurements and corrects the
 latest ones, while others read 40 times per second. Times include the wait in the
 queue. The ranges go from the best to the worst trial.
 
-| | Before | ChunkDB 0.6 | DuckDB |
+| | Before | ChunkDB 0.6.1 | DuckDB |
 |---|---:|---:|---:|
-| 95% of the reads end within | 67–74 ms | 13–19 ms | 12–16 ms |
-| Reads slower than 50 ms | 10–11% | 0–0.9% | 0.1–1.3% |
-| Correction, median | 85–91 ms | 10–15 ms | 12–17 ms |
+| 95% of the reads end within | 67–74 ms | 12–13 ms | 11–12 ms |
+| Reads slower than 50 ms | 10–11% | 0–0.1% | 0.2–0.4% |
+| Correction, median | 85–91 ms | 9–10 ms | 11–12 ms |
 
 ### How to read them
 
@@ -65,6 +66,8 @@ queue. The ranges go from the best to the worst trial.
   faster.
 - **The size depends on the data.** These sensors have few distinct values, which
   compress well. One million rows take 2.4 MiB, against 6.3 of DuckDB.
+- **They change a little from day to day.** On 28 December, with the same programs, 95% of
+  the reads of the last table ended within 13–19 ms for ChunkDB and 12–16 for DuckDB.
 - **A primary key makes a DuckDB file much larger**: 42 MiB for the same million
   rows, nearly all of it index. The first table has no key. The second has one,
   and gives the same times without it.

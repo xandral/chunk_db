@@ -233,7 +233,9 @@ For a few rows this would mean rewriting whole files. That is why the log exists
 10 units from one row to another, and only one of the two rows reached the files, that
 program would find a total that has never existed. So step 2 follows the calls: if one of
 them has also changed other row buckets, their corrections come along, with the other calls
-that touch them. The price is that the first write after a large correction takes longer.
+that touch them. The price is that the first write after a large correction does its work
+too. After correcting a whole day of one sensor, 86,400 rows in 24 files, that write took 0.7
+seconds instead of 0.04.
 
 **The log** is shared by all the tables. It is emptied when nothing is waiting. Otherwise,
 when it has doubled, starting from 4 MiB, it is rewritten without the records that are no
@@ -322,7 +324,8 @@ crash. Its last changes would be missing.
 with its length. Before, two names such as `pumps` and `pumps_` could give the same key, and a
 file of one table could be taken for a file of the other. Databases of format 1, written by
 release 0.6.0, and those without `FORMAT`, from 0.5 or earlier, are converted when they are
-opened. The older releases cannot read them afterwards.
+opened. The older releases [must not open them](../CHANGELOG.md#upgrading-a-database)
+afterwards.
 
 ### Inside a Parquet file
 
