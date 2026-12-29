@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::catalog::{HashRegistry, VersionCatalog};
-use crate::concurrency::CompactionLock;
 use crate::config::table_config::{RowIdStrategy, TableConfig};
-use crate::partitioning::{ColumnGroupMapper, DimensionMap, LevelMap, SplitAxis};
+use crate::partitioning::range_dim::range_bucket_start;
+use crate::partitioning::{
+    cell_row_range, ColumnGroupMapper, DimensionMap, LevelMap, SplitAxis,
+};
 use crate::query::{DirectExecutor, QueryBuilder};
-use crate::storage::manifest::MANIFEST_FILE;
+use crate::storage::manifest::{holds_table, MANIFEST_FILE};
 use crate::storage::{
-    create_dirs, read_format, sync_dir, write_format, ChunkCache, ChunkInfo, Manifest,
+    chunk_path, create_dirs, read_format, sync_dir, write_format, CellCoordinate, ChunkCache,
+    ChunkCoordinate, ChunkInfo, Manifest, FORMAT,
 };
 use crate::write::auto_compaction::{self, CompactionWorker};
 use crate::write::{AutoCompactionConfig, CompactionHandle};
@@ -71,10 +74,57 @@ pub struct ChunkDb {
     tables: HashMap<String, TableState>,
     patch_log: Arc<PatchLog>,
     chunk_cache: Arc<ChunkCache>,
-    /// Per-cell mutual exclusion between compaction and cell splits
-    compaction_lock: Arc<CompactionLock>,
     /// Background compactions, stopped when the database is dropped.
     compactions: Mutex<Vec<CompactionWorker>>,
+}
+
+impl TableState {
+    /// Whether the grid of the table has a cell of this kind.
+    fn fits(&self, coord: &ChunkCoordinate) -> bool {
+        let partitioning = &self.config.partitioning;
+        coord.cell().dimensions_are_consistent()
+            && coord.hash_buckets.len() == partitioning.hash_dimensions.len()
+            && coord.range_buckets.len() == partitioning.range_dimensions.len()
+            && coord.col_group < self.column_mapper.num_groups()
+    }
+
+    /// Whether the rows of a cell are still routed to it. The catalog stores
+    /// the splits of an adaptive grid apart from the files, and from a partial
+    /// copy it can recover older ones.
+    fn is_leaf(&self, cell: &CellCoordinate) -> Result<bool> {
+        let partitioning = &self.config.partitioning;
+        let first_id = cell_row_range(cell.row_bucket, partitioning.chunk_rows, cell.row_level).0;
+        let moduli: Vec<_> =
+            partitioning.hash_dimensions.iter().map(|hash| hash.num_buckets).collect();
+        let sizes: Vec<_> =
+            partitioning.range_dimensions.iter().map(|range| range.chunk_size).collect();
+        let first_values: Vec<_> = (0..sizes.len())
+            .map(|i| range_bucket_start(cell.range_buckets[i], sizes[i], cell.range_levels[i]))
+            .collect();
+        let (level, bucket) = self.level_map.route(first_id);
+        let leaf = self.dimension_map.route(
+            level,
+            bucket,
+            &cell.hash_buckets,
+            &moduli,
+            &first_values,
+            &sizes,
+        )?;
+        Ok(leaf == *cell)
+    }
+
+    /// Refuse a table with a missing part, before anything is written.
+    fn check(&self, chunks: &[ChunkInfo]) -> Result<()> {
+        for chunk in chunks {
+            if !self.is_leaf(&chunk.coord.cell())? {
+                return Err(ChunkDbError::Incomplete(format!(
+                    "the grid of table {:?} is older than its files",
+                    self.config.name
+                )));
+            }
+        }
+        self.manifest.check(chunks)
+    }
 }
 
 /// Build the per-table runtime state (hash registries, column mapper, level
@@ -129,9 +179,12 @@ fn build_table_state(version_catalog: &VersionCatalog, config: TableConfig) -> R
 
 impl ChunkDb {
     /// Open or create a ChunkDB instance. Fails, without changing anything, on
-    /// a database written in a more recent format. A copy without its catalog
-    /// or its log is refused too, but a missing Parquet file is only found by
-    /// the queries that need it.
+    /// a database written in a more recent format.
+    ///
+    /// A copy without some of its files is refused with
+    /// [`ChunkDbError::Incomplete`], because it would look like a database with
+    /// fewer rows. The only part that cannot be checked is the end of the log:
+    /// if it was cut, the last changes are missing as after a power failure.
     pub fn open(base_path: &str) -> Result<Self> {
         let base_path = PathBuf::from(base_path);
         create_dirs(&base_path)?;
@@ -139,15 +192,23 @@ impl ChunkDb {
         let format = read_format(&base_path)?;
 
         let catalog_path = base_path.join("catalog").join("versions");
-        if format.is_some() && !catalog_path.try_exists()? {
-            return Err(ChunkDbError::Serialization(format!(
-                "missing catalog for an existing database at {}. Restore the complete database \
-                 backup",
-                catalog_path.display()
-            )));
+        let wal_path = base_path.join("wal").join("patches.wal");
+        // Until the first opening ends there is no FORMAT and the log is empty.
+        let exists =
+            format.is_some() || std::fs::metadata(&wal_path).is_ok_and(|wal| wal.len() > 0);
+        if exists && !catalog_path.join("db").try_exists()? {
+            return Err(ChunkDbError::Incomplete("the catalog is missing".into()));
         }
         create_dirs(&catalog_path)?;
         let version_catalog = Arc::new(VersionCatalog::open(&catalog_path)?);
+        // From a file that was cut, sled recovers an earlier state.
+        let cut = match format {
+            Some(_) => version_catalog.needs_row_id_scan()?,
+            None => exists && version_catalog.is_uninitialized()?,
+        };
+        if cut {
+            return Err(ChunkDbError::Incomplete("the catalog has lost its content".into()));
+        }
 
         // Load existing tables from catalog
         let mut tables = HashMap::new();
@@ -158,6 +219,11 @@ impl ChunkDb {
                 if config.name != table_name {
                     return Err(ChunkDbError::Serialization(format!(
                         "catalog name {table_name:?} differs from stored table name {:?}", config.name
+                    )));
+                }
+                if !base_path.join(&table_name).join("chunks").try_exists()? {
+                    return Err(ChunkDbError::Incomplete(format!(
+                        "the directory of table {table_name:?} is missing"
                     )));
                 }
                 config.storage.base_path = base_path.to_string_lossy().into_owned();
@@ -173,13 +239,34 @@ impl ChunkDb {
                 )));
             }
         }
+        let old_keys = version_catalog.load_format_1(
+            |table, coord| tables[table].fits(coord),
+            |table, coord, version| chunk_path(&base_path, table, coord, version).exists(),
+        )?;
+        for (name, state) in &tables {
+            let (chunks, ()) = version_catalog.capture(name, || ())?;
+            state.check(&chunks)?;
+        }
+        for entry in std::fs::read_dir(&base_path)? {
+            let entry = entry?;
+            let known = entry.file_name().to_str().is_some_and(|name| tables.contains_key(name));
+            if !known && holds_table(&entry.path()) {
+                return Err(ChunkDbError::Incomplete(format!(
+                    "the catalog does not know the table in {}",
+                    entry.path().display()
+                )));
+            }
+        }
 
         // Durable patch log: updates/deletes are WAL-backed and survive a
         // crash (replayed here); compaction/splits materialize and clear them.
-        let patch_log = Arc::new(PatchLog::recover(
-            &base_path.join("wal").join("patches.wal"),
-            Some(&version_catalog),
-        )?);
+        let patch_log = Arc::new(PatchLog::recover(&wal_path, Some(&version_catalog))?);
+        let pending: usize = tables.keys().map(|name| patch_log.table_counts(name).0).sum();
+        if pending != patch_log.total_entries() {
+            return Err(ChunkDbError::Incomplete(
+                "the log has changes to a table that the catalog does not know".into(),
+            ));
+        }
         if let Some(newest) = patch_log.newest_tx() {
             version_catalog.observe_transactions(newest)?;
         }
@@ -191,19 +278,20 @@ impl ChunkDb {
             tables,
             patch_log,
             chunk_cache,
-            compaction_lock: Arc::new(CompactionLock::new()),
             compactions: Mutex::default(),
         };
         db.recover_row_ids()?;
         db.patch_log.checkpoint()?;
+        // From here on a missing part means an incomplete copy, and an older
+        // version of the library cannot read the catalog.
+        if format != Some(FORMAT) {
+            sync_dir(&catalog_path)?;
+            write_format(&db.base_path)?;
+        }
+        db.version_catalog.convert_format_1(old_keys)?;
         // A crash may have come between a publication and its manifest.
         for state in db.tables.values() {
             db.refresh_manifest(state)?;
-        }
-        // From here on, a missing part means an incomplete copy.
-        if format.is_none() {
-            sync_dir(&catalog_path)?;
-            write_format(&db.base_path)?;
         }
         Ok(db)
     }
@@ -226,19 +314,28 @@ impl ChunkDb {
         Ok(())
     }
 
-    /// Create a table from configuration
+    /// Create a table. If it exists, only check that its settings are the same.
     pub fn create_table(&mut self, mut config: TableConfig) -> Result<()> {
         config.storage.base_path = self.base_path.to_string_lossy().into_owned();
         config.validate()?;
         let table_name = config.name.clone();
         if let Some(current) = self.tables.get(&table_name) {
+            // Until 0.6.0 hashed identifiers had the default of the others.
+            // The files change with `chunk_rows`, but the content does not.
+            let chunk_rows = current.config.partitioning.chunk_rows;
+            if config.has_hashed_ids() && config.partitioning.chunk_rows != chunk_rows {
+                tracing::warn!(table = %table_name, chunk_rows, "chunk_rows cannot change");
+                config.partitioning.chunk_rows = chunk_rows;
+            }
             if *current.config == config {
                 return Ok(());
             }
+            let difference = current.config.difference(&config).unwrap_or_default();
             return Err(ChunkDbError::Config(format!(
-                "table '{table_name}' already exists with a different configuration"
+                "table '{table_name}' already exists with a different configuration: {difference}"
             )));
         }
+        config.validate_new()?;
         self.claim_directory(&table_name)?;
         let table_state = build_table_state(&self.version_catalog, config.clone())?;
         self.refresh_manifest(&table_state)?;
@@ -297,7 +394,6 @@ impl ChunkDb {
             table_state.dimension_map.clone(),
             self.patch_log.clone(),
             self.chunk_cache.clone(),
-            self.compaction_lock.clone(),
             table_state.write_lock.clone(),
             table_state.manifest.clone(),
         )
@@ -606,6 +702,8 @@ pub struct TableBuilder {
     name: String,
     columns: Vec<crate::config::table_config::ColumnConfig>,
     partitioning: crate::config::table_config::PartitioningConfig,
+    /// If it is not set, the default depends on the identifiers.
+    chunk_rows: Option<u64>,
     storage_path: String,
     row_id_strategy: Option<crate::config::table_config::RowIdStrategy>,
 }
@@ -616,12 +714,13 @@ impl TableBuilder {
             name: name.to_string(),
             columns: vec![],
             partitioning: crate::config::table_config::PartitioningConfig {
-                chunk_rows: 100_000,
+                chunk_rows: 0,
                 max_cell_rows: None,
                 range_dimensions: vec![],
                 hash_dimensions: vec![],
                 column_groups: vec![],
             },
+            chunk_rows: None,
             storage_path: storage_path.to_string(),
             row_id_strategy: None,  // Will be inferred from primary keys
         }
@@ -654,9 +753,10 @@ impl TableBuilder {
     }
 
     /// Start a new file every `rows` consecutive row identifiers, 100,000 by
-    /// default. With hashed identifiers use `u64::MAX`.
+    /// default. Hashed identifiers are not consecutive: by default they do not
+    /// divide the table, and `rows` must be at least 2^48.
     pub fn chunk_rows(mut self, rows: u64) -> Self {
-        self.partitioning.chunk_rows = rows;
+        self.chunk_rows = Some(rows);
         self
     }
 
@@ -710,17 +810,12 @@ impl TableBuilder {
 
     /// Identify the rows by a column that is unique in the table: by its value
     /// if it is an integer, by its hash if it is a text.
-    ///
-    /// With a text also set `chunk_rows(u64::MAX)`. Hashes are spread over all
-    /// the 64-bit numbers, and with the default nearly every row would get a
-    /// file of its own.
     pub fn with_primary_key_as_row_id(mut self, column: &str) -> Self {
         self.row_id_strategy = Some(crate::config::table_config::RowIdStrategy::SingleColumn(column.to_string()));
         self
     }
 
-    /// Identify the rows by the hash of columns that are unique together. Also
-    /// set `chunk_rows(u64::MAX)`, see [`Self::with_primary_key_as_row_id`].
+    /// Identify the rows by the hash of columns that are unique together.
     pub fn with_composite_key_as_row_id(mut self, columns: Vec<&str>) -> Self {
         self.row_id_strategy = Some(crate::config::table_config::RowIdStrategy::CompositeHash(
             columns.into_iter().map(String::from).collect()
@@ -745,6 +840,8 @@ impl TableBuilder {
         } else {
             config.infer_row_id_strategy();
         }
+        config.partitioning.chunk_rows =
+            self.chunk_rows.unwrap_or_else(|| config.default_chunk_rows());
 
         config
     }
@@ -755,9 +852,19 @@ pub(crate) fn patch_key(table_name: &str, level: u16, row_bucket: u64) -> Vec<u8
     format!("patch:{}:{}:{}", table_name, level, row_bucket).into_bytes()
 }
 
+/// The row cell (level + bucket) of a patch key of this table.
+pub(crate) fn patched_cell(table_name: &str, key: &[u8]) -> Result<(u16, u64)> {
+    std::str::from_utf8(key)
+        .ok()
+        .and_then(|key| key.strip_prefix("patch:")?.strip_prefix(table_name)?.strip_prefix(':'))
+        .and_then(|cell| cell.split_once(':'))
+        .and_then(|(level, bucket)| Some((level.parse().ok()?, bucket.parse().ok()?)))
+        .ok_or_else(|| ChunkDbError::Serialization("invalid key in the log of changes".into()))
+}
+
 /// Patch-log key holding a table's hot buffer (WAL-backed buffered inserts).
-/// Deliberately outside the `patch:` namespace: the compactor's per-cell walk
-/// skips it, and no cell scan ever applies it as a chunk patch.
+/// Deliberately outside the `patch:` namespace: no cell scan ever applies it as
+/// a chunk patch.
 pub(crate) fn hot_buffer_key(table_name: &str) -> Vec<u8> {
     format!("hot:{}", table_name).into_bytes()
 }

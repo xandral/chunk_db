@@ -53,8 +53,24 @@ struct TableIndex {
     view: OnceLock<Arc<[ChunkInfo]>>,
 }
 
-/// Coordinate encoding written before local hash/range levels existed. It is
-/// retained solely for transparent catalog-key migration on first rewrite.
+/// The key of a file starts with the length and the name of its table.
+fn chunk_prefix(table: &str) -> Vec<u8> {
+    format!("__chunk_v2__{}:{table}:", table.len()).into_bytes()
+}
+
+fn chunk_key(table: &str, coord: &ChunkCoordinate) -> Result<Vec<u8>> {
+    let mut key = chunk_prefix(table);
+    bincode::serialize_into(&mut key, coord)
+        .map_err(|e| crate::ChunkDbError::Serialization(e.to_string()))?;
+    Ok(key)
+}
+
+/// Format 1 joined the name of the table, "__" and the coordinate. The first
+/// byte of a coordinate could thus pass for the last letter of a longer name,
+/// as with the tables `pumps` and `pumps_`. See `load_format_1`.
+const FORMAT_1_PREFIX: &[u8] = b"__chunk__";
+
+/// Coordinate encoding written before local hash/range levels existed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LegacyChunkCoordinate {
     row_bucket: u64,
@@ -203,20 +219,9 @@ impl VersionCatalog {
         table_name: &str,
         coord: &ChunkCoordinate,
     ) -> Result<Option<u64>> {
-        let key = self.coord_to_key(table_name, coord)?;
-        if let Some(bytes) = self.db.get(&key)? {
-            return Ok(Some(decode_version(&bytes)?));
-        }
-
-        // A pre-adaptive coordinate has a different bincode key. Fall back
-        // only for a fully level-zero coordinate; refined cells never had a
-        // legacy representation.
-        if let Some(legacy_key) = self.legacy_coord_to_key(table_name, coord)? {
-            if let Some(bytes) = self.db.get(legacy_key)? {
-                return Ok(Some(decode_version(&bytes)?));
-            }
-        }
-        Ok(None)
+        self.ensure_index_loaded(table_name)?;
+        let index = self.chunk_index.read().unwrap();
+        Ok(index[table_name].versions.get(coord).copied())
     }
 
     /// Update version for a coordinate in a specific table
@@ -230,21 +235,12 @@ impl VersionCatalog {
         self.commit_grid_change(table_name, &[], &version, None, None, Default::default(), || ())
     }
 
-    /// Install all physical groups and their WAL retirement points in one
-    /// durable catalog transaction. All corresponding files are synced first.
-    pub(crate) fn publish_chunks(
-        &self,
-        table_name: &str,
-        versions: &[(ChunkCoordinate, u64)],
-        patch_log: &PatchLog,
-        retired: &[(Vec<u8>, u64)],
-    ) -> Result<()> {
-        self.publish_insert(table_name, versions, patch_log, retired, None)
-    }
-
-    /// A direct insert or flush that introduces explicit Snowflake IDs must
-    /// publish the allocator floor together with the files that contain them.
-    pub(crate) fn publish_insert(
+    /// Install files and the retirement points of the changes they contain in
+    /// one durable catalog transaction. The files are synced first.
+    ///
+    /// Explicit Snowflake IDs also raise the floor of the allocator, together
+    /// with the files that contain them.
+    pub(crate) fn publish(
         &self,
         table_name: &str,
         versions: &[(ChunkCoordinate, u64)],
@@ -301,37 +297,15 @@ impl VersionCatalog {
         }
 
         let mut versions: HashMap<ChunkCoordinate, u64> = HashMap::new();
-        let prefix = format!("__chunk__{}__", table_name);
-        // Old catalog keys join table and binary coordinate with "__".
-        // A registered table with a longer name can share this exact prefix.
-        // Match a full, valid coordinate suffix before skipping another table.
-        let nested: Vec<_> = self
-            .list_tables()?
-            .into_iter()
-            .map(|name| format!("__chunk__{name}__"))
-            .filter(|other| other.len() > prefix.len() && other.starts_with(&prefix))
-            .collect();
-
-        for item in self.db.scan_prefix(prefix.as_bytes()) {
+        let prefix = chunk_prefix(table_name);
+        for item in self.db.scan_prefix(&prefix) {
             let (key, value) = item?;
-            if nested.iter().any(|other| {
-                key.strip_prefix(other.as_bytes())
-                    .is_some_and(|tail| decode_coordinate(tail).is_ok())
-            }) {
-                continue;
-            }
-            let coord_bytes = &key[prefix.len()..];
-            let coord = decode_coordinate(coord_bytes).map_err(|e| {
+            let coord = decode_coordinate(&key[prefix.len()..]).map_err(|e| {
                 crate::ChunkDbError::Serialization(format!(
-                    "undecodable chunk coordinate key for table '{}': {}",
-                    table_name, e
+                    "undecodable chunk coordinate key for table '{table_name}': {e}"
                 ))
             })?;
-            let version = decode_version(&value)?;
-            versions
-                .entry(coord)
-                .and_modify(|existing| *existing = (*existing).max(version))
-                .or_insert(version);
+            versions.insert(coord, decode_version(&value)?);
         }
 
         let table_index = TableIndex {
@@ -340,6 +314,68 @@ impl VersionCatalog {
         };
         index.insert(table_name.to_string(), table_index);
         Ok(())
+    }
+
+    /// Add the files recorded in format 1 to the index, without changing the
+    /// catalog. Returns their keys, for `convert_format_1`.
+    ///
+    /// A key that can be read in more ways belongs to the table that `fits`
+    /// its coordinate and, if that is not enough, to the one where the file
+    /// `exists`. Versions are never shared, so only one table can have it.
+    pub(crate) fn load_format_1(
+        &self,
+        fits: impl Fn(&str, &ChunkCoordinate) -> bool,
+        exists: impl Fn(&str, &ChunkCoordinate, u64) -> bool,
+    ) -> Result<Vec<sled::IVec>> {
+        let tables = self.list_tables()?;
+        let mut keys = vec![];
+        for item in self.db.scan_prefix(FORMAT_1_PREFIX) {
+            let (key, value) = item?;
+            let version = decode_version(&value)?;
+            let mut owners: Vec<_> = tables
+                .iter()
+                .filter_map(|table| {
+                    let name = key[FORMAT_1_PREFIX.len()..].strip_prefix(table.as_bytes())?;
+                    let coord = decode_coordinate(name.strip_prefix(b"__")?).ok()?;
+                    fits(table, &coord).then_some((table, coord))
+                })
+                .collect();
+            if owners.len() > 1 {
+                owners.retain(|(table, coord)| exists(table, coord, version));
+            }
+            let (Some((table, coord)), true) = (owners.pop(), owners.is_empty()) else {
+                return Err(crate::ChunkDbError::Serialization(format!(
+                    "cannot tell which table owns the catalog key {:?}",
+                    String::from_utf8_lossy(&key)
+                )));
+            };
+            self.ensure_index_loaded(table)?;
+            let mut index = self.chunk_index.write().unwrap();
+            let files = index.get_mut(table).expect("loaded above");
+            let latest = files.versions.entry(coord).or_insert(version);
+            *latest = version.max(*latest);
+            files.view.take();
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    /// Record the files of the index in the current format, and remove the old
+    /// keys. All in one step: after a crash the next opening starts again.
+    pub(crate) fn convert_format_1(&self, old_keys: Vec<sled::IVec>) -> Result<()> {
+        if old_keys.is_empty() {
+            return Ok(());
+        }
+        let mut batch = sled::Batch::default();
+        for (table, files) in &*self.chunk_index.read().unwrap() {
+            for (coord, version) in &files.versions {
+                batch.insert(chunk_key(table, coord)?, &version.to_be_bytes());
+            }
+        }
+        for key in old_keys {
+            batch.remove(key);
+        }
+        self.install(batch)
     }
 
     /// The files of a table and whatever `pending` reads, both as of one
@@ -536,19 +572,10 @@ impl VersionCatalog {
     ) -> Result<()> {
         self.ensure_index_loaded(table_name)?;
         for parent in parents {
-            batch.remove(self.coord_to_key(table_name, parent)?);
-            if let Some(legacy_key) = self.legacy_coord_to_key(table_name, parent)? {
-                batch.remove(legacy_key);
-            }
+            batch.remove(chunk_key(table_name, parent)?);
         }
         for (child, version) in children {
-            batch.insert(
-                self.coord_to_key(table_name, child)?,
-                &version.to_be_bytes(),
-            );
-            if let Some(legacy_key) = self.legacy_coord_to_key(table_name, child)? {
-                batch.remove(legacy_key);
-            }
+            batch.insert(chunk_key(table_name, child)?, &version.to_be_bytes());
         }
 
         if let Some(snapshot) = level_map_snapshot {
@@ -601,43 +628,6 @@ impl VersionCatalog {
                 .map_err(|e| crate::ChunkDbError::Serialization(e.to_string())),
             None => Ok(vec![]),
         }
-    }
-
-    fn coord_to_key(&self, table_name: &str, coord: &ChunkCoordinate) -> Result<Vec<u8>> {
-        // Create key with table name prefix: __chunk__{table}__[coord_bytes]
-        let coord_bytes = bincode::serialize(coord)
-            .map_err(|e| crate::ChunkDbError::Serialization(e.to_string()))?;
-
-        let prefix = format!("__chunk__{}__", table_name);
-        let mut key = prefix.into_bytes();
-        key.extend_from_slice(&coord_bytes);
-
-        Ok(key)
-    }
-
-    fn legacy_coord_to_key(
-        &self,
-        table_name: &str,
-        coord: &ChunkCoordinate,
-    ) -> Result<Option<Vec<u8>>> {
-        if coord.hash_levels.iter().any(|&level| level != 0)
-            || coord.range_levels.iter().any(|&level| level != 0)
-        {
-            return Ok(None);
-        }
-        let legacy = LegacyChunkCoordinate {
-            row_bucket: coord.row_bucket,
-            level: coord.level,
-            col_group: coord.col_group,
-            hash_buckets: coord.hash_buckets.clone(),
-            range_buckets: coord.range_buckets.clone(),
-        };
-        let coord_bytes = bincode::serialize(&legacy)
-            .map_err(|e| crate::ChunkDbError::Serialization(e.to_string()))?;
-        let prefix = format!("__chunk__{}__", table_name);
-        let mut key = prefix.into_bytes();
-        key.extend_from_slice(&coord_bytes);
-        Ok(Some(key))
     }
 
     /// Get range statistics for a table/column
@@ -746,7 +736,7 @@ impl VersionCatalog {
         Ok(start_id)
     }
 
-    /// Buffered IDs are durable in the hot WAL until publish_insert moves
+    /// Buffered IDs are durable in the hot WAL until `publish` moves
     /// their floor into the catalog. Replay restores this bound on every open.
     pub(crate) fn observe_buffered_row_ids(&self, floor: u64) {
         let _guard = self.allocation.lock().unwrap();
@@ -812,23 +802,99 @@ mod tests {
         assert!(error.to_string().contains("could not acquire lock"), "{error}");
     }
 
-    #[test]
-    fn legacy_coordinate_keys_are_read_and_migrated_on_write() {
+    /// A catalog that knows these tables and has these format 1 keys.
+    fn format_1(tables: &[&str], files: &[(&[u8], u64)]) -> (tempfile::TempDir, VersionCatalog) {
         let dir = tempfile::tempdir().unwrap();
         let catalog = VersionCatalog::open(dir.path()).unwrap();
-        let coord = ChunkCoordinate::new(3, 1, vec![7], vec![9]);
-        let legacy_key = catalog.legacy_coord_to_key("events", &coord)
-            .unwrap()
-            .unwrap();
-        catalog.db.insert(&legacy_key, &4u64.to_be_bytes()).unwrap();
+        for table in tables {
+            let config = crate::TableBuilder::new(table, "unused").build();
+            catalog.save_table_config(&config).unwrap();
+        }
+        for (key, version) in files {
+            catalog.db.insert(key, &version.to_be_bytes()).unwrap();
+        }
+        (dir, catalog)
+    }
 
-        assert_eq!(catalog.get_latest_version("events", &coord).unwrap(), Some(4));
-        let chunks = catalog.all_chunks("events").unwrap();
-        assert_eq!(chunks, vec![(coord.clone(), 4)]);
+    fn old_key(table: &str, coord: &impl Serialize) -> Vec<u8> {
+        [b"__chunk__", table.as_bytes(), b"__", &bincode::serialize(coord).unwrap()].concat()
+    }
 
-        catalog.update_version("events", &coord, 5).unwrap();
-        assert!(catalog.db.get(legacy_key).unwrap().is_none());
-        assert_eq!(catalog.get_latest_version("events", &coord).unwrap(), Some(5));
+    fn legacy(row_bucket: u64, hash_buckets: Vec<u64>) -> LegacyChunkCoordinate {
+        LegacyChunkCoordinate {
+            row_bucket,
+            level: 0,
+            col_group: 0,
+            hash_buckets,
+            range_buckets: vec![],
+        }
+    }
+
+    #[test]
+    fn format_1_keys_are_loaded_then_converted() {
+        let coord = ChunkCoordinate::new(3, 0, vec![7], vec![]);
+        // The same file under both encodings of its coordinate: the last wins.
+        let files = [
+            (old_key("events", &legacy(3, vec![7])), 4),
+            (old_key("events", &coord), 9),
+            (old_key("events", &legacy(5, vec![1])), 6),
+        ];
+        let files = files.each_ref().map(|(key, version)| (&key[..], *version));
+        let (dir, catalog) = format_1(&["events"], &files);
+        let old = catalog.load_format_1(|_, _| true, |_, _, _| false).unwrap();
+        assert_eq!(old.len(), 3);
+        let expected = vec![(coord, 9), (ChunkCoordinate::new(5, 0, vec![1], vec![]), 6)];
+        let chunks = |catalog: &VersionCatalog| {
+            let mut chunks = catalog.all_chunks("events").unwrap();
+            chunks.sort();
+            chunks
+        };
+        assert_eq!(chunks(&catalog), expected);
+        // Until the conversion the catalog is as it was.
+        assert_eq!(catalog.db.scan_prefix(FORMAT_1_PREFIX).count(), 3);
+        catalog.convert_format_1(old).unwrap();
+        assert_eq!(catalog.db.scan_prefix(FORMAT_1_PREFIX).count(), 0);
+        assert_eq!(chunks(&catalog), expected);
+        drop(catalog);
+        let catalog = VersionCatalog::open(dir.path()).unwrap();
+        assert_eq!(chunks(&catalog), expected);
+        assert!(catalog.load_format_1(|_, _| false, |_, _, _| false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_old_key_goes_to_the_table_that_can_own_it() {
+        // 95 is the letter `_`: the key starts like one of `pumps_`.
+        let underscore = old_key("pumps", &ChunkCoordinate::new(95, 0, vec![], vec![]));
+        let (_dir, catalog) = format_1(&["pumps", "pumps_"], &[(&underscore, 8)]);
+        catalog.load_format_1(|_, _| true, |_, _, _| false).unwrap();
+        assert_eq!(catalog.all_chunks("pumps").unwrap()[0].0.row_bucket, 95);
+        assert!(catalog.all_chunks("pumps_").unwrap().is_empty());
+
+        // This key fits a table `t` with a hash dimension and a table
+        // `t__abcdef` without. The files tell which of them wrote it.
+        let row_bucket = u64::from_le_bytes(*b"abcdef__");
+        let key = old_key("t", &legacy(row_bucket, vec![0]));
+        assert_eq!(key, old_key("t__abcdef", &legacy(1 << 32, vec![])));
+        let fits = |table: &str, coord: &ChunkCoordinate| {
+            coord.hash_buckets.len() == usize::from(table == "t")
+        };
+        for (stored, owners) in [
+            (&["t"][..], Some((1, 0))),
+            (&["t__abcdef"], Some((0, 1))),
+            (&[], None),
+            (&["t", "t__abcdef"], None),
+        ] {
+            let (_dir, catalog) = format_1(&["t", "t__abcdef"], &[(&key, 8)]);
+            let loaded = catalog.load_format_1(fits, |table, _, version| {
+                assert_eq!(version, 8);
+                stored.contains(&table)
+            });
+            let files = |table| catalog.all_chunks(table).unwrap().len();
+            assert_eq!(loaded.ok().map(|_| (files("t"), files("t__abcdef"))), owners);
+        }
+        // No table of the catalog could have written it.
+        let (_dir, catalog) = format_1(&["t"], &[(&key, 8)]);
+        assert!(catalog.load_format_1(|_, _| false, |_, _, _| true).is_err());
     }
 
     #[test]

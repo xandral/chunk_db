@@ -51,7 +51,7 @@ pub fn project_patches_to_schema(
         .collect()
 }
 
-fn project_batch(batch: &RecordBatch, schema: &SchemaRef) -> crate::Result<RecordBatch> {
+pub(crate) fn project_batch(batch: &RecordBatch, schema: &SchemaRef) -> crate::Result<RecordBatch> {
     let source_schema = batch.schema();
     let columns: crate::Result<Vec<_>> = schema
         .fields()

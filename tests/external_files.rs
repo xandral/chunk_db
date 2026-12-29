@@ -1,9 +1,11 @@
 //! `manifest.json` is the contract with programs that read the Parquet files
 //! directly. These tests read them without the library's query path.
 use arrow::array::{ArrayRef, AsArray, Int64Array, UInt64Array};
-use arrow::datatypes::Int64Type;
-use chunk_db::{ChunkDb, RecordBatch, TableBuilder};
+use arrow::datatypes::{Int64Type, UInt64Type};
+use chunk_db::{ChunkDb, ChunkDbError, RecordBatch, TableBuilder};
+use futures::executor::block_on;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,8 +163,19 @@ fn a_missing_stale_or_damaged_manifest_is_rebuilt_on_open() {
     assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), modified);
 }
 
+/// The rows as the library reads them.
+fn internal(db: &ChunkDb) -> Vec<(i64, i64)> {
+    let mut rows = vec![];
+    for batch in block_on(db.select(&["id", "v"]).from(T).execute()).unwrap() {
+        let column = |name| batch[name].as_primitive::<Int64Type>().values().to_vec();
+        rows.extend(column("id").into_iter().zip(column("v")));
+    }
+    rows.sort_unstable();
+    rows
+}
+
 #[test]
-fn a_failed_update_fails_no_write_and_loses_no_listed_file() {
+fn a_list_that_cannot_be_updated_is_reported_and_loses_no_listed_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let db = create(root.to_str().unwrap(), None);
@@ -171,13 +184,251 @@ fn a_failed_update_fails_no_write_and_loses_no_listed_file() {
     // A directory in the place of the temporary file makes it unwritable.
     let obstacle = root.join(T).join("manifest.json.tmp");
     std::fs::create_dir(&obstacle).unwrap();
+    // After an error the caller would add the rows again.
     db.insert(T, &batch(&[(1, 2)])).unwrap();
-    db.insert(T, &batch(&[(2, 3)])).unwrap();
+    db.insert_buffered(T, &batch(&[(2, 3)])).unwrap();
+    // These can be repeated, and promise files that other programs can find.
+    let outdated = |result: Result<(), ChunkDbError>| {
+        assert!(matches!(result, Err(ChunkDbError::Manifest { table, .. }) if table == T));
+    };
+    outdated(db.flush_hot_buffer(T).map(drop));
+    db.update_rows(T, &batch(&[(0, 10)])).unwrap();
+    outdated(db.compact(T).map(drop));
+    outdated(db.compact(T).map(drop));
+    outdated(db.rebalance(T).map(drop));
+    assert_eq!(internal(&db), [(0, 10), (1, 2), (2, 3)]);
+    assert_eq!(db.patch_log().total_entries(), 0);
     assert_eq!(listed(&root), before);
     assert!(db.collect_garbage(T, Duration::ZERO).is_err());
     assert_eq!(read(&before), [(0, 1)]);
-    // The next collection repairs the list first, then removes the rest.
+    // Repeating the call repairs the list.
     std::fs::remove_dir(&obstacle).unwrap();
-    assert_eq!(db.collect_garbage(T, Duration::ZERO).unwrap().files_removed, 2);
+    assert_eq!(db.compact(T).unwrap().chunks_compacted, 0);
+    assert_eq!(read(&listed(&root)), internal(&db));
+    assert_eq!(db.collect_garbage(T, Duration::ZERO).unwrap().files_removed, 3);
+    assert_eq!(read(&listed(&root)), internal(&db));
+}
+
+/// The age of a replaced file decides when GC removes it. If the date cannot
+/// be written, the file must stay in the list instead.
+#[cfg(unix)]
+#[test]
+fn a_replaced_file_stays_listed_until_its_age_can_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let permit = |file: &Path, mode| {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = create(root.to_str().unwrap(), None);
+    db.insert(T, &batch(&[(0, 1)])).unwrap();
+    let first = listed(&root);
+    let old = |file: &Path| {
+        let file = File::options().write(true).open(file).unwrap();
+        file.set_modified(SystemTime::now() - 48 * HOUR).unwrap();
+    };
+    // Its owner can date a file that is read-only.
+    old(&first[0]);
+    permit(&first[0], 0o444);
+    db.insert(T, &batch(&[(1, 2)])).unwrap();
+    let kept = db.collect_garbage(T, HOUR).unwrap();
+    assert_eq!((kept.files_removed, kept.files_kept_young), (0, 1));
+    assert_eq!(read(&first), [(0, 1)]);
+
+    // This one leaves the catalog while the list cannot be written, and then
+    // cannot be opened either.
+    let second = listed(&root);
+    old(&second[0]);
+    let obstacle = root.join(T).join("manifest.json.tmp");
+    std::fs::create_dir(&obstacle).unwrap();
+    db.insert(T, &batch(&[(2, 3)])).unwrap();
+    std::fs::remove_dir(&obstacle).unwrap();
+    permit(&second[0], 0);
+    if File::open(&second[0]).is_ok() {
+        return; // The administrator can open everything.
+    }
+    let error = db.compact(T).unwrap_err();
+    let name = second[0].file_name().unwrap().to_str().unwrap();
+    assert!(matches!(&error, ChunkDbError::Manifest { .. }), "{error}");
+    assert!(error.to_string().contains(name), "{error}");
+    assert_eq!(listed(&root), second);
+    assert!(db.collect_garbage(T, HOUR).is_err());
+    assert!(second[0].exists());
+    permit(&second[0], 0o444);
+    db.compact(T).unwrap();
     assert_eq!(read(&listed(&root)), [(0, 1), (1, 2), (2, 3)]);
+    assert_eq!(db.collect_garbage(T, HOUR).unwrap().files_removed, 0);
+    assert_eq!(read(&second), [(0, 1), (1, 2)]);
+}
+
+/// One value for each ID, or for none of them.
+type Ledger = BTreeMap<i64, i64>;
+
+/// The rows of the listed files of a table with one file for `v` and another
+/// for the rest. Fails if a row is listed twice, or in one of them only.
+fn listed_ledger(root: &Path) -> Ledger {
+    let mut groups = [BTreeMap::new(), BTreeMap::new()];
+    let manifest = manifest(root);
+    for file in manifest["files"].as_array().unwrap() {
+        let path = root.join(T).join(file["path"].as_str().unwrap());
+        let group = file["column_group"].as_u64().unwrap() as usize;
+        let reader = ParquetRecordBatchReader::try_new(File::open(path).unwrap(), 1024).unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let ids = batch["__row_id"].as_primitive::<UInt64Type>().values();
+            let values = batch[["id", "v"][group]].as_primitive::<Int64Type>().values();
+            for (id, value) in ids.iter().zip(values) {
+                assert_eq!(groups[group].insert(*id, *value), None, "row {id} is listed twice");
+            }
+        }
+    }
+    let [ids, values] = groups;
+    assert!(ids.keys().eq(values.keys()), "the column groups hold different rows");
+    ids.into_values().zip(values.into_values()).collect()
+}
+
+/// Every call works on pairs of rows that are far apart, and gives them two
+/// values with sum zero that tell which call it was. Other programs may see
+/// the rows as they were some calls ago, but never a part of a call.
+#[test]
+fn other_programs_see_each_call_whole() {
+    const PAIRS: u64 = 40;
+    // Four pairs have their first rows in the same row bucket, and the second
+    // ones in another, whatever the configuration.
+    let first = |pair: i64| ((pair / 4) << 21) + pair % 4;
+    let second = |pair: i64| first(pair) + (1 << 40);
+    for (seed, max_cell_rows, partitioned) in [
+        (1, None, false),
+        (2, None, true),
+        (3, Some(5), false),
+        (4, Some(5), true),
+        (5, Some(2), true),
+    ] {
+        let mut state: u64 = seed;
+        let mut random = move |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.to_str().unwrap();
+        let mut db = ChunkDb::open(path).unwrap();
+        let mut table = TableBuilder::new(T, path)
+            .add_column("id", "Int64", false)
+            .add_column("time", "Int64", false)
+            .add_column("sensor", "Int64", false)
+            .add_column("v", "Int64", false)
+            .chunk_rows(8)
+            .with_primary_key_as_row_id("id")
+            .add_column_group(vec!["id", "time", "sensor"])
+            .add_column_group(vec!["v"]);
+        if partitioned {
+            table = table.add_range_dimension("time", 40).add_hash_dimension("sensor", 2);
+        }
+        if let Some(rows) = max_cell_rows {
+            table = table.chunk_rows(1 << 20).max_cell_rows(rows);
+        }
+        db.create_table(table.build()).unwrap();
+        let key = |id: i64| id as u64 ^ (1 << 63);
+        let ids = |pairs: &BTreeSet<i64>| -> Vec<i64> {
+            pairs.iter().flat_map(|&pair| [first(pair), second(pair)]).collect()
+        };
+        let rows = |pairs: &BTreeSet<i64>, call: i64| {
+            let column = |values: &dyn Fn(i64) -> [i64; 2]| -> ArrayRef {
+                Arc::new(Int64Array::from_iter_values(pairs.iter().flat_map(|&pair| values(pair))))
+            };
+            let row_ids = UInt64Array::from_iter_values(ids(pairs).into_iter().map(key));
+            RecordBatch::try_from_iter([
+                ("__row_id", Arc::new(row_ids) as _),
+                ("id", column(&|pair| [first(pair), second(pair)])),
+                ("time", column(&|pair| [10 * pair; 2])),
+                ("sensor", column(&|pair| [pair % 3; 2])),
+                ("v", column(&|_| [call, -call])),
+            ])
+            .unwrap()
+        };
+
+        // What the calls wrote, the pairs of each one, and its last deletion.
+        let mut model = Ledger::new();
+        let mut calls: Vec<BTreeSet<i64>> = vec![BTreeSet::new()];
+        let mut deleted = BTreeMap::new();
+        let mut before = Ledger::new();
+        for step in 0..150 {
+            let call = calls.len() as i64;
+            let mut pairs: BTreeSet<_> =
+                (0..1 + random(4)).map(|_| random(PAIRS) as i64).collect();
+            let present = random(3) > 0;
+            pairs.retain(|&pair| model.contains_key(&first(pair)) == present);
+            let action = random(14);
+            match action {
+                _ if pairs.is_empty() => {}
+                0..=3 if present => drop(db.update_rows(T, &rows(&pairs, call)).unwrap()),
+                4..=5 if present => {
+                    let ids: Vec<_> = ids(&pairs).into_iter().map(key).collect();
+                    db.delete_rows(T, &ids).unwrap();
+                }
+                0..=5 => drop(db.insert_buffered(T, &rows(&pairs, call)).unwrap()),
+                // Direct inserts also replace the rows with the same ID.
+                6..=7 => drop(db.insert(T, &rows(&pairs, call)).unwrap()),
+                _ => pairs.clear(),
+            }
+            match action {
+                8..=9 => drop(db.flush_hot_buffer(T).unwrap()),
+                10 => drop(db.compact(T).unwrap()),
+                11 => drop(db.rebalance(T).unwrap()),
+                12 => drop(db.collect_garbage(T, Duration::ZERO).unwrap()),
+                13 => {
+                    drop(db);
+                    db = ChunkDb::open(path).unwrap();
+                }
+                _ => {}
+            }
+            let delete = present && (4..=5).contains(&action);
+            for &pair in &pairs {
+                if delete {
+                    deleted.insert(pair, call);
+                    model.remove(&first(pair));
+                    model.remove(&second(pair));
+                } else {
+                    model.insert(first(pair), call);
+                    model.insert(second(pair), -call);
+                }
+            }
+            calls.push(if delete { BTreeSet::new() } else { pairs });
+
+            let context = format!("seed {seed}, step {step}, action {action}");
+            let listed = listed_ledger(&root);
+            for pair in 0..PAIRS as i64 {
+                let seen = listed.get(&first(pair)).copied();
+                let other = listed.get(&second(pair)).map(|v| -v);
+                assert_eq!(seen, other, "{context}: half of pair {pair}");
+                if let (Some(old), Some(new)) = (before.get(&first(pair)), seen) {
+                    assert!(new >= *old, "{context}: pair {pair} went back");
+                }
+                // The other pairs of the call that wrote this one have it too,
+                // unless a later call has changed or deleted them.
+                let Some(call) = seen else { continue };
+                for other in &calls[call as usize] {
+                    let gone = deleted.get(other).is_some_and(|&later| later > call);
+                    let reached = listed.get(&first(*other)).map_or(gone, |&value| value >= call);
+                    assert!(reached, "{context}: call {call} reached {pair} but not {other}");
+                }
+            }
+            if action == 10 {
+                assert_eq!(listed, model, "{context}");
+            }
+            before = listed;
+
+            let mut found = Ledger::new();
+            for batch in block_on(db.select(&["id", "v"]).from(T).execute()).unwrap() {
+                let column = |name| batch[name].as_primitive::<Int64Type>().values().to_vec();
+                for (id, value) in column("id").into_iter().zip(column("v")) {
+                    assert_eq!(found.insert(id, value), None, "{context}: {id} read twice");
+                }
+            }
+            assert_eq!(found, model, "{context}");
+        }
+        db.compact(T).unwrap();
+        assert_eq!(listed_ledger(&root), model);
+    }
 }

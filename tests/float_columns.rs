@@ -241,3 +241,34 @@ async fn float_aggregates_do_not_lose_small_values() {
     let nans = values.iter().flat_map(|b| b["wide"].as_primitive::<Float64Type>().values().to_vec());
     assert_eq!(nans.filter(|v| v.is_nan()).count(), 1);
 }
+
+#[tokio::test]
+async fn the_average_of_very_large_numbers_is_not_infinite() {
+    let max = f64::MAX;
+    let inf = f64::INFINITY;
+    for (values, sum, average) in [
+        (vec![1e308; 3], inf, 1e308),
+        (vec![max; 7], inf, max),
+        (vec![-max; 7], -inf, -max),
+        (vec![max, -max, max, -max], 0.0, 0.0),
+        (vec![1e308, 1e308, -1e308, -4e307], 6e307, 1.5e307),
+        (vec![1e308, 1e308, -1e308, -1e308, 8.0], 8.0, 1.6),
+        (vec![max, 9.9e291, 9.9e291], inf, max / 3.0),
+        (vec![max, inf], inf, inf),
+        (vec![inf, 1.0], inf, inf),
+        (vec![5e-324; 4], 2e-323, 5e-324),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path().to_str().unwrap());
+        let rows = (0..).zip(&values).map(|(id, value)| (id, (Some(*value), None))).collect();
+        db.insert(T, &batch(&rows)).unwrap();
+        let q = || db.select_all(T);
+        assert_eq!(q().sum_f64("wide").await.unwrap(), sum, "{values:?}");
+        assert_eq!(q().avg("wide").await.unwrap(), average, "{values:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path().to_str().unwrap());
+    let rows = [(0, (Some(f64::INFINITY), None)), (1, (Some(f64::NEG_INFINITY), None))].into();
+    db.insert(T, &batch(&rows)).unwrap();
+    assert!(db.select_all(T).avg("wide").await.unwrap().is_nan());
+}

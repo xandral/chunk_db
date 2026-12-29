@@ -43,6 +43,13 @@ pub fn range_bucket_at_level(value: i64, chunk_size: u64, level: u16) -> crate::
     Ok(i64_to_ordered_u64(signed_bucket))
 }
 
+/// The first value of a bucket: ceil(bucket * chunk_size / 2^level).
+pub(crate) fn range_bucket_start(bucket: u64, chunk_size: u64, level: u16) -> i64 {
+    let signed_bucket = i128::from((bucket ^ (1 << 63)) as i64);
+    let start = -(-signed_bucket * i128::from(chunk_size)).div_euclid(1 << level);
+    start.max(i64::MIN.into()) as i64
+}
+
 /// Calculate range bucket from value.
 ///
 /// Uses floor division (div_euclid) so that values in [k*chunk_size, (k+1)*chunk_size)
@@ -169,6 +176,22 @@ mod tests {
         }
         assert!(range_level_is_splittable(size, 3));
         assert!(!range_level_is_splittable(size, 4));
+    }
+
+    #[test]
+    fn a_bucket_starts_with_its_first_value() {
+        for (size, level) in [(1, 0), (10, 0), (10, 3), (16, 4), (1000, 9), (u64::MAX, 63)] {
+            let bucket = |value| range_bucket_at_level(value, size, level).unwrap();
+            let far = [i64::MIN, i64::MIN + 1, i64::MIN + 999, i64::MAX - 1, i64::MAX];
+            for value in (-300..300).chain(far) {
+                let first = range_bucket_start(bucket(value), size, level);
+                assert!(first <= value, "{value} {size} {level}");
+                assert_eq!(bucket(first), bucket(value), "{value} {size} {level}");
+                if let Some(before) = first.checked_sub(1) {
+                    assert!(bucket(before) < bucket(value), "{value} {size} {level}");
+                }
+            }
+        }
     }
 
     #[test]

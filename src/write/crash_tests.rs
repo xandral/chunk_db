@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::process::{self, Command};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use crate::{partitioning::i64_to_ordered_u64 as key, ChunkDb, RecordBatch, TableBuilder};
 use arrow::array::{Int64Array, UInt64Array};
@@ -12,6 +13,7 @@ use futures::executor::block_on;
 const CHILD: &str = "CHUNKDB_CRASH_TEST_SCENARIO";
 const EXIT: i32 = 73;
 const TABLE: &str = "ledger";
+const HOUR: Duration = Duration::from_secs(3600);
 
 type Probe = Box<dyn Fn(&str)>;
 
@@ -163,11 +165,15 @@ fn listed_rows(table: &std::path::Path) -> Vec<(i64, i64)> {
 fn worker(op: &str, phase: &str) -> ! {
     std::fs::create_dir("fresh").unwrap();
     let db = prepare("fresh", op, None);
+    // The files were written long ago, and are current until now.
+    for file in std::fs::read_dir(format!("fresh/{TABLE}/chunks")).unwrap() {
+        let file = std::fs::File::options().write(true).open(file.unwrap().path()).unwrap();
+        file.set_modified(SystemTime::now() - 48 * HOUR).unwrap();
+    }
     STOP.with(|stop| *stop.borrow_mut() = Some(phase.into()));
     run(&db, op);
     stop_at("ack");
-    db.collect_garbage(TABLE, std::time::Duration::ZERO)
-        .unwrap();
+    db.collect_garbage(TABLE, Duration::ZERO).unwrap();
     stop_at("gc");
     panic!("interruption at {op}/{phase} was not reached");
 }
@@ -212,6 +218,7 @@ fn interrupted_writes_publish_whole_batches() {
         "before_catalog",
         "catalog_durable",
         "manifest",
+        "listed",
         "ack",
         "gc",
     ][..];
@@ -245,29 +252,26 @@ fn interrupted_writes_publish_whole_batches() {
             // Even before recovery the manifest lists one state of the files:
             // the new one only when the write also had the time to list it.
             let table = dir.path().join("fresh").join(TABLE);
-            let whole = matches!(op, "compact" | "flush" | "insert");
-            let listed = matches!(phase, "ack" | "gc") && whole;
+            let publishes = matches!(op, "compact" | "flush" | "flush_amended" | "insert");
+            let listed = matches!(phase, "listed" | "ack" | "gc") && publishes;
             let stored = if listed { &expected[..] } else { BASE };
-            if op != "flush_amended" {
-                assert_eq!(listed_rows(&table), stored, "{scenario}");
-            }
+            assert_eq!(listed_rows(&table), stored, "{scenario}");
             let db = ChunkDb::open(path).unwrap();
             verify(&db, &expected);
-            if committed && whole {
+            if committed && publishes {
                 assert_eq!(listed_rows(&table), expected, "{scenario}");
             }
-            if matches!(op, "flush" | "compact") {
+            // The flush also writes the changes to stored rows, because calls
+            // on both kinds of rows link them to the buffer.
+            if publishes && op != "insert" {
                 assert_eq!(db.patch_log().total_entries() == 0, committed, "{scenario}");
             }
-            if op == "flush_amended" {
-                // Changes to materialized rows stay pending. The buffer, with
-                // its insert, correction and delete, is retired as a whole.
-                let hot = crate::api::database::hot_buffer_key(TABLE);
-                assert_eq!(db.patch_log().has_patches(&hot), !committed, "{scenario}");
-            }
+            // Programs that read the previous list have their hour, although
+            // the replaced files are old.
+            let kept = db.collect_garbage(TABLE, HOUR).unwrap();
+            assert_eq!(kept.files_removed, 0, "{scenario}");
             db.compact(TABLE).unwrap();
-            db.collect_garbage(TABLE, std::time::Duration::ZERO)
-                .unwrap();
+            db.collect_garbage(TABLE, Duration::ZERO).unwrap();
             drop(db);
             verify(&ChunkDb::open(path).unwrap(), &expected);
         }
@@ -314,7 +318,7 @@ fn reads_during_a_write_do_not_wait_and_see_it_whole() {
                     let reader = reader.clone();
                     std::thread::spawn(move || tx.send(rows(&reader)));
                     let found = rx
-                        .recv_timeout(std::time::Duration::from_secs(20))
+                        .recv_timeout(Duration::from_secs(20))
                         .unwrap_or_else(|_| panic!("{op}: a read waits at {phase}"));
                     let mut log = log.borrow_mut();
                     let started = log.iter().any(|(_, new)| *new);
@@ -328,7 +332,7 @@ fn reads_during_a_write_do_not_wait_and_see_it_whole() {
                 let phases: Vec<_> = seen.borrow().iter().map(|(phase, _)| phase.clone()).collect();
                 assert!(phases.iter().any(|phase| phase == last), "{op}: {phases:?}");
                 verify(&db, &after);
-                db.collect_garbage(TABLE, std::time::Duration::ZERO).unwrap();
+                db.collect_garbage(TABLE, Duration::ZERO).unwrap();
                 verify(&db, &after);
             }
         }

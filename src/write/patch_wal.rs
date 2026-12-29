@@ -63,10 +63,7 @@ impl PatchWal {
         if create {
             crate::storage::create_dirs(parent)?;
         } else if !path.try_exists()? {
-            return Err(ChunkDbError::Serialization(format!(
-                "missing WAL for an existing database at {}. Restore the complete database backup",
-                path.display()
-            )));
+            return Err(ChunkDbError::Incomplete(format!("{} is missing", path.display())));
         }
         // Resolve relative paths once, before taking the lock or replaying.
         let name = path.file_name().ok_or_else(|| ChunkDbError::Config("invalid WAL path".into()))?;

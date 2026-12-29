@@ -1,5 +1,7 @@
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::collections::HashSet;
 
@@ -13,8 +15,13 @@ pub struct TableConfig {
     pub row_id_strategy: RowIdStrategy,
 }
 
+// These two only fill what a YAML file leaves out, until `from_yaml` decides.
 fn default_row_id_strategy() -> RowIdStrategy {
     RowIdStrategy::Snowflake
+}
+
+fn default_chunk_rows() -> u64 {
+    100_000
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +59,7 @@ pub enum RowIdStrategy {
 pub struct PartitioningConfig {
     /// Rows per chunk bucket. With the adaptive grid (max_cell_rows set) this
     /// is the level-0 base cell width in row-id space — make it coarse.
+    #[serde(default = "default_chunk_rows")]
     pub chunk_rows: u64,
 
     /// Adaptive row grid: split a row cell in half when a chunk file exceeds
@@ -108,11 +116,85 @@ pub struct StorageConfig {
 }
 
 impl TableConfig {
-    /// Load from YAML file
+    /// Load from YAML file. As with `TableBuilder`, the primary keys identify
+    /// the rows unless `row_id_strategy` says otherwise, and the default of
+    /// `chunk_rows` depends on the identifiers.
     pub fn from_yaml(path: &str) -> crate::Result<Self> {
+        #[derive(Deserialize)]
+        struct Given {
+            row_id_strategy: Option<IgnoredAny>,
+            partitioning: GivenPartitioning,
+        }
+        #[derive(Deserialize)]
+        struct GivenPartitioning {
+            chunk_rows: Option<IgnoredAny>,
+        }
         let content = std::fs::read_to_string(path)?;
-        serde_yaml::from_str(&content)
-            .map_err(|e| crate::ChunkDbError::Config(e.to_string()))
+        let invalid = |error: serde_yaml::Error| crate::ChunkDbError::Config(error.to_string());
+        let mut config: Self = serde_yaml::from_str(&content).map_err(invalid)?;
+        let given: Given = serde_yaml::from_str(&content).map_err(invalid)?;
+        if given.row_id_strategy.is_none() {
+            config.infer_row_id_strategy();
+        }
+        if given.partitioning.chunk_rows.is_none() {
+            config.partitioning.chunk_rows = config.default_chunk_rows();
+        }
+        Ok(config)
+    }
+
+    /// Whether the identifiers are hashes, spread over all 64-bit numbers.
+    pub(crate) fn has_hashed_ids(&self) -> bool {
+        match &self.row_id_strategy {
+            RowIdStrategy::Snowflake => false,
+            RowIdStrategy::CompositeHash(_) => true,
+            RowIdStrategy::SingleColumn(name) => self
+                .columns
+                .iter()
+                .any(|column| column.name == *name && !column.parse_data_type().is_integer()),
+        }
+    }
+
+    /// Consecutive numbers fill one file after the other. Hashes would nearly
+    /// all get a file of their own, so by default they are not divided.
+    pub(crate) fn default_chunk_rows(&self) -> u64 {
+        if self.has_hashed_ids() {
+            u64::MAX
+        } else {
+            default_chunk_rows()
+        }
+    }
+
+    /// The rules for new tables only. A table that breaks them still opens.
+    pub(crate) fn validate_new(&self) -> crate::Result<()> {
+        self.validate()?;
+        let smallest = 1 << 48;
+        if self.has_hashed_ids() && self.partitioning.chunk_rows < smallest {
+            return Err(crate::ChunkDbError::Config(format!(
+                "with chunk_rows {} nearly every row of {:?} would have its own file, because its \
+                 identifiers are hashes: leave chunk_rows out, or use at least {smallest}",
+                self.partitioning.chunk_rows, self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// The first setting that is not the same in another configuration.
+    pub(crate) fn difference(&self, other: &Self) -> Option<String> {
+        let (grid, other_grid) = (&self.partitioning, &other.partitioning);
+        let settings: [(&str, &dyn Debug, &dyn Debug); 7] = [
+            ("row_id_strategy", &self.row_id_strategy, &other.row_id_strategy),
+            ("columns", &self.columns, &other.columns),
+            ("chunk_rows", &grid.chunk_rows, &other_grid.chunk_rows),
+            ("max_cell_rows", &grid.max_cell_rows, &other_grid.max_cell_rows),
+            ("range_dimensions", &grid.range_dimensions, &other_grid.range_dimensions),
+            ("hash_dimensions", &grid.hash_dimensions, &other_grid.hash_dimensions),
+            ("column_groups", &grid.column_groups, &other_grid.column_groups),
+        ];
+        settings
+            .into_iter()
+            .map(|(name, this, other)| (name, format!("{this:?}"), format!("{other:?}")))
+            .find(|(_, this, other)| this != other)
+            .map(|(name, this, other)| format!("{name} is {this}, not {other}"))
     }
 
     /// Validate every invariant relied upon by routing and physical layout.

@@ -20,17 +20,29 @@ pub(crate) struct NumericStats {
 struct FloatStats {
     sum: f64,
     lost: f64,
+    /// The sum is multiplied by `SCALE`. It starts when the numbers get close
+    /// to the largest one, because their average is never larger than them.
+    scaled: bool,
     min: Option<f64>,
     max: Option<f64>,
 }
 
+/// 2^-64, room for the sum of as many values as can be counted.
+const SCALE: f64 = 1.0 / (1u128 << 64) as f64;
+
 impl FloatStats {
     fn add(&mut self, value: f64) {
-        let sum = self.sum + value;
-        self.lost += if self.sum.abs() >= value.abs() {
-            (self.sum - sum) + value
+        if !self.scaled && self.sum.abs().max(value.abs()) > f64::MAX / 4.0 {
+            self.scaled = true;
+            self.sum *= SCALE;
+            self.lost *= SCALE;
+        }
+        let term = if self.scaled { value * SCALE } else { value };
+        let sum = self.sum + term;
+        self.lost += if self.sum.abs() >= term.abs() {
+            (self.sum - sum) + term
         } else {
-            (value - sum) + self.sum
+            (term - sum) + self.sum
         };
         self.sum = sum;
         let wins = |better: bool| better || value.is_nan();
@@ -39,11 +51,21 @@ impl FloatStats {
     }
 
     fn sum(&self) -> f64 {
-        // The correction has no meaning after an infinity or an overflow.
-        if self.sum.is_finite() {
-            self.sum + self.lost
-        } else {
-            self.sum
+        self.sum_over(1.0)
+    }
+
+    fn sum_over(&self, divisor: f64) -> f64 {
+        // The correction has no meaning after an infinity.
+        let sum = if self.sum.is_finite() { self.sum + self.lost } else { self.sum };
+        sum / divisor / if self.scaled { SCALE } else { 1.0 }
+    }
+
+    fn avg(&self, count: u64) -> f64 {
+        let avg = self.sum_over(count as f64);
+        match (self.min, self.max) {
+            // Rounding must not carry it out of the values, up to infinity.
+            (Some(min), Some(max)) if min <= max && !avg.is_nan() => avg.clamp(min, max),
+            _ => avg,
         }
     }
 }
@@ -113,10 +135,11 @@ impl NumericStats {
     }
 
     pub fn avg(&self) -> f64 {
-        if self.count == 0 {
-            return 0.0;
+        match &self.float {
+            _ if self.count == 0 => 0.0,
+            Some(float) => float.avg(self.count),
+            None => self.sum as f64 / self.count as f64,
         }
-        self.sum_f64() / self.count as f64
     }
 
     pub fn min(&self) -> Result<Option<i64>> {

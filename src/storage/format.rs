@@ -9,8 +9,12 @@ const FORMAT_FILE: &str = "FORMAT";
 const PREFIX: &str = "chunk_db format ";
 
 /// Raise it when an earlier version of the library would misread or damage
-/// the files. A directory without the file predates format 1, which reads it.
-const FORMAT: u32 = 1;
+/// the files. This version reads all the earlier formats:
+///
+/// - none: before the file existed;
+/// - 1: the catalog keys did not have the length of the table name;
+/// - 2: they have it.
+pub(crate) const FORMAT: u32 = 2;
 
 /// The version written in a database directory, `None` if there is none.
 /// Fails before anything else touches a directory that is too recent.

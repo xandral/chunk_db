@@ -56,8 +56,6 @@ pub use write::{BatchInserter, RebalanceResult};
 pub mod query;
 pub use query::{Filter, FilterOp, FilterValue, CompositeFilter, QueryBuilder, DirectExecutor};
 
-pub mod concurrency;
-
 pub mod api;
 pub use api::{AdaptiveGridStats, ChunkDb, GcResult, TableBuilder};
 

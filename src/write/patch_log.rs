@@ -141,11 +141,15 @@ impl PatchLog {
     /// Drop the records that are no longer pending: at once when nothing is
     /// left, otherwise when the file has doubled. Without the second case one
     /// change that is never compacted would keep the log of all later ones.
-    fn reclaim(&self, wal: &mut PatchWal) -> crate::Result<()> {
+    ///
+    /// A failure is not one of the caller, whose work is already durable. It
+    /// only leaves extra bytes, and recovery skips what they contain.
+    fn reclaim(&self, wal: &mut PatchWal) {
         if self.patches.read().unwrap().is_empty() || wal.has_doubled() {
-            self.rewrite(wal)?;
+            if let Err(error) = self.rewrite(wal) {
+                tracing::warn!(%error, "log of pending changes not shortened");
+            }
         }
-        Ok(())
     }
 
     pub fn record(&self, chunk_key: &[u8], tx_id: u64, op: PatchOp) -> crate::Result<()> {
@@ -192,14 +196,45 @@ impl PatchLog {
         }
     }
 
-    /// Reclaim the WAL after a publication. A failure only leaves extra bytes
-    /// to replay: recovery skips what the catalog has already retired.
+    /// Reclaim the WAL after a publication.
     pub(crate) fn trim(&self) {
         if let Some(mut wal) = self.lock_wal() {
-            if let Err(error) = self.reclaim(&mut wal) {
-                tracing::warn!(%error, "WAL checkpoint deferred after publishing files");
+            self.reclaim(&mut wal);
+        }
+    }
+
+    /// The pending changes under these keys and all those linked to them by a
+    /// call, since one call can change rows under several keys. They must
+    /// reach the files together: other programs do not read the log, and
+    /// would find only a part of the call.
+    pub(crate) fn linked(&self, table: &str, keys: &[ChunkKey]) -> PatchMap {
+        let map = self.patches.read().unwrap();
+        let mut queue: Vec<_> = keys.iter().filter(|key| map.contains_key(*key)).collect();
+        let mut linked = PatchMap::new();
+        if queue.is_empty() {
+            return linked;
+        }
+        let prefix = format!("patch:{table}:");
+        let hot = crate::api::database::hot_buffer_key(table);
+        let mut calls: HashMap<u64, Vec<&ChunkKey>> = HashMap::new();
+        for (key, entries) in &*map {
+            if table_key(key, prefix.as_bytes(), &hot) {
+                for entry in entries {
+                    calls.entry(entry.tx_id).or_default().push(key);
+                }
             }
         }
+        while let Some(key) = queue.pop() {
+            if linked.contains_key(key) {
+                continue;
+            }
+            let entries = &map[key];
+            for entry in entries {
+                queue.extend(calls.remove(&entry.tx_id).unwrap_or_default());
+            }
+            linked.insert(key.clone(), entries.clone());
+        }
+        linked
     }
 
     /// Every pending change of one table.
@@ -304,7 +339,7 @@ impl PatchLog {
         }
         let removed = self.patches.write().unwrap().remove(chunk_key);
         if let Some(wal) = &mut wal {
-            self.reclaim(wal)?;
+            self.reclaim(wal);
         }
         Ok(removed.unwrap_or_default())
     }
@@ -319,7 +354,7 @@ impl PatchLog {
         }
         self.retire(&[(chunk_key.to_vec(), max_tx)]);
         if let Some(wal) = &mut wal {
-            self.reclaim(wal)?;
+            self.reclaim(wal);
         }
         Ok(())
     }
@@ -458,6 +493,29 @@ mod tests {
         let patches = log.get_patches(b"c2");
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].tx_id, 5);
+    }
+
+    /// Shortening the file is only maintenance. The changes were already
+    /// removed, so an error would hide them from the caller for good.
+    #[test]
+    fn a_log_that_cannot_be_shortened_still_removes_and_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patches.wal");
+        let log = PatchLog::with_wal(&path).unwrap();
+        log.record(b"c1", 1, PatchOp::Delete(vec![7])).unwrap();
+        // The new file starts with this name.
+        let obstacle = dir.path().join("patches.wal.tmp");
+        std::fs::create_dir(&obstacle).unwrap();
+        assert!(log.checkpoint().is_err());
+        let removed = log.drain(b"c1").unwrap();
+        assert!(matches!(&removed[0].op, PatchOp::Delete(ids) if ids == &[7]));
+        log.record(b"c2", 2, PatchOp::Delete(vec![8])).unwrap();
+        log.clear_patches_up_to(b"c2", 2).unwrap();
+        log.record(b"c3", 3, PatchOp::Delete(vec![9])).unwrap();
+        drop(log);
+        std::fs::remove_dir(&obstacle).unwrap();
+        let log = PatchLog::with_wal(&path).unwrap();
+        assert_eq!(log.dirty_chunks(), [b"c3"]);
     }
 
     fn assert_same_entries(a: &[PatchEntry], b: &[PatchEntry]) {
