@@ -111,9 +111,30 @@ fn open_sled(path: &Path, patience: Duration) -> sled::Result<Db> {
             {
                 std::thread::sleep(Duration::from_millis(2))
             }
+            Err(sled::Error::Corruption { .. }) if remove_unfinished_summary(path)? => {}
             opened => return opened,
         }
     }
+}
+
+/// At every opening sled 0.34 writes a summary of its log to a new file, and
+/// then renames it. If the process stops in between, the next opening takes
+/// the unfinished file for the last summary and fails, forever. The log still
+/// has everything. Returns whether there was such a file.
+///
+/// Nobody else is writing it: sled reads the summaries under its lock.
+fn remove_unfinished_summary(path: &Path) -> sled::Result<bool> {
+    let mut found = false;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("snap.") && name.ends_with(".generating") {
+            std::fs::remove_file(entry.path())?;
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 impl VersionCatalog {
@@ -859,6 +880,32 @@ mod tests {
         let catalog = VersionCatalog::open(dir.path()).unwrap();
         assert_eq!(chunks(&catalog), expected);
         assert!(catalog.load_format_1(|_, _| false, |_, _, _| false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_opening_does_not_block_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let coord = ChunkCoordinate::new(0, 0, vec![], vec![]);
+        let mut summaries = 0;
+        for version in 1..=5 {
+            let catalog = VersionCatalog::open(dir.path()).unwrap();
+            catalog.update_version("t", &coord, version).unwrap();
+            drop(catalog);
+            let files = std::fs::read_dir(dir.path()).unwrap().map(|file| file.unwrap());
+            let summary = files
+                .filter(|file| file.file_name().to_string_lossy().starts_with("snap."))
+                .map(|file| std::fs::read(file.path()).unwrap())
+                .next()
+                .unwrap_or_default();
+            summaries += usize::from(!summary.is_empty());
+            for length in [0, 5, summary.len() / 2, summary.len()] {
+                let unfinished = dir.path().join("snap.7FFFFFFFFFFFFFFF.generating");
+                std::fs::write(unfinished, &summary[..length.min(summary.len())]).unwrap();
+                let catalog = VersionCatalog::open(dir.path()).unwrap();
+                assert_eq!(catalog.get_latest_version("t", &coord).unwrap(), Some(version));
+            }
+        }
+        assert!(summaries > 2);
     }
 
     #[test]
