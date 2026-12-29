@@ -118,9 +118,10 @@ everything has.
 | while it writes Parquet files | the previous files, still current. The new ones are leftovers, for `collect_garbage` |
 | after the catalog has reached the disk | the new files. It skips what they already contain in the log |
 | before the manifest is replaced | an old list, and writes it again |
+| while it opens the database | the same data. It removes what the interrupted opening has left |
 
-The tests stop a process at each of these points, open the database again, and compare
-every row.
+The tests stop a process at each of these points, and also at random moments. Then they open
+the database again and compare every row.
 
 ---
 
@@ -177,8 +178,8 @@ Corrections and deletions use it to name the rows.
 Columns declared with `add_primary_key` become the identifier in the same way.
 
 - **A hash can be any 64-bit number.** With an ordinary `chunk_rows` nearly every row would
-  fall in a bucket of its own, and so in a file of its own. That is why the guide asks for
-  `chunk_rows(u64::MAX)`.
+  fall in a bucket of its own, and so in a file of its own. So with hashes the default is a
+  single bucket, and a new table cannot have a `chunk_rows` smaller than 2^48.
 - Two different keys can have the same hash, and would be taken for the same row. The
   probability that it happens is about 1 in 60,000 with 25 million rows, and 3% with a
   billion.
@@ -211,26 +212,28 @@ contain the log.
 crash, or not at all. The rows then wait in memory until `flush_hot_buffer`, `compact` or
 the threshold of a `StreamInserter` writes them to Parquet.
 
-**A write to the files**, whether an `insert` or a flush, always does the same work:
-
-1. it computes the cell of every row;
-2. for each cell it reads the current file, adds the rows, sorts them and writes a new
-   version;
-3. it makes all the new versions current with one transaction of the catalog;
-4. it divides the cells that have become [too large](#cells-that-grow-too-much), if the
-   table asks for it.
-
-For a few rows this would mean rewriting whole files. That is why the log exists.
-
 **Corrections and deletions** are also one record of the log, even for rows that have not
 reached the files. A correction must leave the row in its cell.
 
-**Compaction** rewrites the files that contain changed rows, writes the rows that are
-waiting, and joins again the divided cells that have become small.
+**A write to the files**, whether an `insert`, a flush or a compaction, always does the same
+work:
 
-A write to the files also applies the corrections that are waiting for the same row buckets,
-but not those of the others. This is why other programs can see
-[part of a large correction](guide.md#known-problems) until the next compaction.
+1. it computes the cell of every new row;
+2. it takes the corrections that are waiting for the same row buckets, and all those that
+   belong to the same calls. A compaction takes everything;
+3. for each cell it reads the current file, applies the corrections, adds the new rows,
+   sorts them and writes a new version;
+4. it makes all the new versions current with one transaction of the catalog;
+5. it divides the cells that have become [too large](#cells-that-grow-too-much), if the
+   table asks for it. A compaction also joins those that have become small.
+
+For a few rows this would mean rewriting whole files. That is why the log exists.
+
+**The files hold whole calls.** Another program reads them without the log. If a call moves
+10 units from one row to another, and only one of the two rows reached the files, that
+program would find a total that has never existed. So step 2 follows the calls: if one of
+them has also changed other row buckets, their corrections come along, with the other calls
+that touch them. The price is that the first write after a large correction takes longer.
 
 **The log** is shared by all the tables. It is emptied when nothing is waiting. Otherwise,
 when it has doubled, starting from 4 MiB, it is rewritten without the records that are no
@@ -280,7 +283,13 @@ complete list. The [guide](guide.md#share-the-files) shows how to use it.
 
 `collect_garbage(table, min_age)` deletes the files that are neither in the manifest nor in
 a view of this process. The age of a file starts when it leaves the manifest, because that is
-when other programs stop finding it.
+when other programs stop finding it. It is the date of the file, which is renewed just before
+the manifest is replaced. If a date cannot be renewed, the old manifest stays.
+
+A manifest that cannot be replaced, for example because the disk is full, is an error for
+`compact`, `flush_hot_buffer` and `rebalance`, which can be repeated. For `insert` it is only
+a warning in the diagnostic log of the program: the rows are saved, and an error would make
+the program save them twice. The next write to the table tries again.
 
 ### Opening a database
 
@@ -288,18 +297,32 @@ when other programs stop finding it.
 
 1. it reads `FORMAT`, and refuses a database written by a newer library;
 2. it opens the catalog and loads the tables. If the catalog is locked, because the database
-   is open elsewhere or has just been closed, it waits for five seconds at most. If there is
-   a `FORMAT` but no catalog or no log, the copy is incomplete and is refused. It does not
-   check that the catalog has something in it, nor that every Parquet file is there;
-3. it checks that no two tables share a folder;
+   is open elsewhere or has just been closed, it waits for five seconds at most;
+3. it checks that nothing is missing, as described below;
 4. it reads the log, and skips what the files already contain. A damaged record stops the
    opening and leaves the log as it is, to be examined;
 5. it checks the counter of the generated identifiers;
-6. it rewrites the log without the records that are no longer needed, and the manifests that
-   are out of date.
+6. it rewrites the log without the records that are no longer needed, converts the catalog of
+   an older release, and replaces the manifests that are out of date.
 
-A database without `FORMAT` comes from release 0.5 or earlier. It is opened, its generated
-identifiers are checked once for duplicates, and it receives format 1.
+Before step 5 nothing changes outside the folder of the catalog. So a copy that has been
+refused can be completed, and opened again.
+
+**What is checked.** A copy with a missing part would look like a database with fewer rows, so
+it is refused. The catalog must be there with its content, and every table must have its
+folder. Every current Parquet file must exist, and end as such a file ends. The parts must
+also be of the same moment: a manifest cannot be ahead of the catalog, no file can be in a
+cell that has since been divided, and neither a folder nor the log can name a table that the
+catalog does not know.
+
+One thing cannot be noticed: a log that lacks its end looks like one that was interrupted by a
+crash. Its last changes would be missing.
+
+**Formats.** Release 0.6.1 writes format 2. In the catalog, the name of a table is now stored
+with its length. Before, two names such as `pumps` and `pumps_` could give the same key, and a
+file of one table could be taken for a file of the other. Databases of format 1, written by
+release 0.6.0, and those without `FORMAT`, from 0.5 or earlier, are converted when they are
+opened. The older releases cannot read them afterwards.
 
 ### Inside a Parquet file
 
@@ -350,8 +373,7 @@ One process at a time opens a database. Its threads can share a `ChunkDb`:
 lock of the catalog. A write swaps the files and forgets the changes they now contain under
 one write guard, and a view copies both under one read guard. The disk is not touched under
 it, except when a table is loaded for the first time. Locks are taken in this order: table
-write lock, compaction lock, transaction counter, log, `chunk_index`, waiting changes, pins
-and cache.
+write lock, transaction counter, log, `chunk_index`, waiting changes, pins and cache.
 
 ---
 
@@ -375,13 +397,12 @@ in Italian, have the methods and the data.
 
 A trial with real measurements comes first: it tells which of these matter.
 
-1. **Correct the [known problems](guide.md#known-problems).**
-2. **Replace the aging dependencies**, together. `bincode` 1 and `serde_yaml` are no longer
-   maintained, and `sled` announces a new file format. It needs a format 2 that converts the
-   existing databases, and release 0.6 already refuses databases newer than itself.
-3. **Accept new rows while the waiting ones are being written to Parquet.**
-4. **Return results as a stream**, instead of holding them in memory.
-5. **Put several cells in one file.** It would remove the problem of small files, and is the
+1. **Replace the aging dependencies**, together. `bincode` 1 and `serde_yaml` are no longer
+   maintained, and `sled` announces a new file format. It needs a format 3 that converts the
+   existing databases.
+2. **Accept new rows while the waiting ones are being written to Parquet.**
+3. **Return results as a stream**, instead of holding them in memory.
+4. **Put several cells in one file.** It would remove the problem of small files, and is the
    largest change. A
    [design proposal](https://github.com/xandral/chunk_db/blob/1c1e85ae7893536c99c7932083d75f471d9b529a/docs/design.md),
    in Italian, describes it.
@@ -392,10 +413,10 @@ A trial with real measurements comes first: it tells which of these matter.
 |---|---|
 | [`src/api/database.rs`](../src/api/database.rs) | `ChunkDb` and `TableBuilder`: opening, tables, garbage collection |
 | [`src/config/table_config.rs`](../src/config/table_config.rs) | definitions of the tables, and their validation |
-| [`src/write/batch_insert.rs`](../src/write/batch_insert.rs) | inserts, corrections, waiting rows, division and joining of cells |
+| [`src/write/batch_insert.rs`](../src/write/batch_insert.rs) | every write: new rows, corrections, compaction, division and joining of cells |
 | [`src/write/patch_log.rs`](../src/write/patch_log.rs), [`patch_wal.rs`](../src/write/patch_wal.rs) | waiting changes in memory, and their log on disk |
 | [`src/write/patch_apply.rs`](../src/write/patch_apply.rs) | applying waiting changes to rows |
-| [`src/write/compaction.rs`](../src/write/compaction.rs), [`auto_compaction.rs`](../src/write/auto_compaction.rs) | compaction, also in the background |
+| [`src/write/auto_compaction.rs`](../src/write/auto_compaction.rs) | compaction in the background |
 | [`src/write/stream_insert.rs`](../src/write/stream_insert.rs) | `StreamInserter` |
 | [`src/catalog/version_catalog.rs`](../src/catalog/version_catalog.rs) | current files, views, counters |
 | [`src/partitioning/`](../src/partitioning) | the formulas of the grid, and the cells that have been divided |

@@ -26,7 +26,8 @@ flowchart LR
   crashes, it is still there.
 - **Make corrections easy.** Sensors drift and fail. Any row can be changed or
   deleted at any time.
-- **Keep the data open.** Other programs read the files, even while yours is recording.
+- **Keep the data open.** Other programs read the files, even while yours is recording,
+  and never find half of a change.
 - **Read only what is needed.** A query opens only the files that can contain its answer.
 
 ChunkDB does not replace a database. It has no SQL and no joins, and only one program
@@ -187,8 +188,7 @@ frame = data.df()  # the same rows for pandas
 ## Before you rely on it
 
 Power loss, Windows, network drives, archives larger than memory and runs of several days
-have not been tested. Keep a copy of data that matters, and read the
-[limits](docs/guide.md#limits) and the [known problems](docs/guide.md#known-problems).
+have not been tested. Keep a copy of the data, and read the [limits](docs/guide.md#limits).
 
 ## Documentation
 

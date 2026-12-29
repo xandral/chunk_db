@@ -3,6 +3,61 @@
 These versions are stages of development. The library has not been published on
 crates.io yet, and `Cargo.toml` still says 0.1.0.
 
+## Upgrading a database
+
+1. Stop the program and copy the whole directory of the database, `wal` included.
+2. Open it with the new version. The first opening converts the catalog. From release 0.5
+   it also checks all the generated identifiers, and can take longer.
+3. Call `compact` once on every table. The files of an older version can hold a part of a
+   correction, and this completes it.
+4. Do not open it with an older version again: it would fail, or find no tables. To go
+   back, use the copy.
+
+Two kinds of tables need attention:
+
+- **Created from a YAML file with `primary_key`.** Release 0.6.0 and the earlier ones ignored
+  the key and numbered the rows. To keep using such a table, add
+  `row_id_strategy: Snowflake` to the file.
+- **With a text or several columns as identifier, and an ordinary `chunk_rows`.** They work
+  as before, but nearly every row has a file of its own. The guide tells
+  [how to copy them](docs/guide.md#everything-is-slow-with-thousands-of-small-files) into a
+  new table.
+
+## 0.6.1 — December 2026
+
+Only corrections. They come from two outside reviews, and from killing a program that writes
+thousands of times.
+
+### Fixed
+
+- **Other programs never find a part of a change.** After a correction of rows in several
+  files, a later write could bring only some of them to the Parquet files.
+- **Similar names of tables**, such as `pumps` and `pumps_`, no longer block the database.
+  Release 0.5 could also delete files that were in use. A database that did not open for this
+  reason opens again.
+- **An interrupted opening** no longer blocks the database. It happened about once in a
+  hundred times that a program was killed while it opened one. Such a database opens again.
+- **Incomplete copies are refused.** `open` used to accept a copy without some Parquet files,
+  with an empty catalog, or with parts of different moments.
+- **`collect_garbage` keeps the files that were just replaced**, also after a crash or when
+  the date of a file cannot be changed. It could delete them at once.
+- `compact`, `flush_hot_buffer` and `rebalance` return an error when they cannot update
+  `manifest.json`. It was only a warning, and other programs kept reading old files.
+- `create_table_from_yaml` uses the columns with `primary_key` as identifier, like
+  `TableBuilder`.
+- A row saved by release 0.5 that was still in the log, once corrected to a missing value, can
+  be corrected again.
+- `avg` is right for values close to the largest `Float64`. It gave infinity.
+
+### Changed
+
+- With a text or several columns as identifier, `chunk_rows` can be left out, and a small one
+  is refused.
+- When a table already exists with another definition, the error tells the first difference.
+- New errors: `ChunkDbError::Incomplete` and `ChunkDbError::Manifest`.
+- The database has format 2.
+- `Compactor` and the module `concurrency` are no longer public. Use `ChunkDb::compact`.
+
 ## 0.6 — December 2026
 
 Makes the library ready for a first trial with real measurements. The
@@ -48,14 +103,6 @@ end of the process.
   `ChunkDb`. Their `new` functions are no longer public.
 - `HashRegistry::new` takes only the number of groups.
 - Rust 1.91 or later is required.
-
-### Upgrading a database
-
-1. Stop the program and copy the whole directory of the database, `wal` included.
-2. Open it with the new version. The first opening checks all the generated
-   identifiers and can take longer.
-3. Do not open it with an older version again, which could discard pending
-   changes. To go back, use the copy.
 
 ## 0.5 — August 2026
 

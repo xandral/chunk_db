@@ -9,7 +9,6 @@ yet, start from the [quickstart](../README.md#quickstart).
 - **Now and then:** [Keep it tidy](#keep-it-tidy) ·
   [Back up and upgrade](#back-up-and-upgrade)
 - **Good to know:** [Guarantees](#guarantees) · [Limits](#limits) ·
-  [Known problems](#known-problems) ·
   [When something goes wrong](#when-something-goes-wrong)
 
 The Rust code comes from [`examples/guide.rs`](../examples/guide.rs), a program that
@@ -79,15 +78,14 @@ db.create_table(
         .add_column("sensor", "Utf8", false)
         .add_column("value", "Float64", true)
         .with_composite_key_as_row_id(vec!["time", "sensor"])
-        .chunk_rows(u64::MAX) // always, with this kind of key
         .add_range_dimension("time", 3_600_000)
         .add_hash_dimension("sensor", 4)
         .build(),
 )?;
 ```
 
-- **Do not forget `chunk_rows(u64::MAX)`** when the key is a text or several columns.
-  Without it nearly every row gets a file of its own, and everything becomes slow.
+- When the key is a text or several columns, as here, leave `chunk_rows` out. Only the
+  period and the groups divide the rows.
 - If the key is one integer column, use `.with_primary_key_as_row_id("id")` and choose
   `chunk_rows` as above.
 - **The time alone is not a key** if two sensors can be read at the same instant. The
@@ -96,6 +94,26 @@ db.create_table(
 
 `create_table` can stay at the beginning of your program. If the table is already
 there, and is the same, it does nothing.
+
+### The definition in a file
+
+`create_table_from_yaml` reads the definition from a file. This is the table of the
+quickstart:
+
+```yaml
+name: measurements
+columns:
+  - {name: time, data_type: Int64}
+  - {name: sensor, data_type: Utf8}
+  - {name: value, data_type: Float64, nullable: true}
+partitioning:
+  range_dimensions: [{column: time, chunk_size: 3600000}]
+  hash_dimensions: [{column: sensor, num_buckets: 4}]
+  chunk_rows: 1000000
+storage: {base_path: db}
+```
+
+Add `primary_key: true` to the columns that tell one row from another, if there are any.
 
 ## Save
 
@@ -246,6 +264,8 @@ data = pd.concat(pd.read_parquet(table / file["path"]) for file in files)
 
 - The files contain what has been written to Parquet. Rows that are still in the log,
   and corrections that have not been compacted, are missing. `compact` adds them.
+- The rows of one call reach the files together. A program can find an older state, but
+  never a part of a correction.
 - For a short period, query from your program: ChunkDB already knows which files to open,
   while DuckDB looks into all of them. For SQL, and for totals over the whole archive, use
   DuckDB. The [benchmarks](../benchmarks/README.md#duckdb-on-the-files-of-chunkdb) compare
@@ -264,7 +284,9 @@ db.collect_garbage("measurements", Duration::from_secs(3600))?;
 ```
 
 **`compact`** is useful after many corrections, because queries become faster, and before
-other programs read the files. It can also run by itself:
+other programs read the files. After a large correction call it at a quiet moment.
+Otherwise the next write to the files may have to do that work, and take longer. It can
+also run by itself:
 
 ```rust
 let compaction = db.start_auto_compaction("measurements", AutoCompactionConfig::default());
@@ -286,7 +308,11 @@ other programs. Your own queries are always safe.
 
 Close the database, then copy its whole folder: `catalog`, `wal` and the tables belong
 together. A copy made while the program is running can be incomplete. To restore, put
-the whole folder back.
+the whole folder back, in an empty place.
+
+`open` refuses a copy with a missing or shortened file, or with parts of different
+moments, and changes nothing in the tables. It cannot notice one thing: if the end of the
+log is missing, so are the last changes.
 
 Before you use a new version of the library, make a copy and read
 [how to upgrade](../CHANGELOG.md#upgrading-a-database). An older version must not open
@@ -305,7 +331,8 @@ the database again.
 ## Limits
 
 - One process at a time opens a database. Its threads can share it, and take turns when
-  they write to the same table.
+  they write to the same table. While waiting rows are being written to the Parquet files,
+  new ones for that table wait too.
 - The result of a query must fit in memory.
 - There are no joins, sorting or grouping. DuckDB can do them on the files.
 - Long periods are read more slowly than in a DuckDB database. See the
@@ -313,47 +340,47 @@ the database again.
 - Not tested: power loss, failing disks, network drives, Windows, archives larger than
   memory, runs of several days.
 
-## Known problems
-
-Found in December 2026 and not corrected yet.
-
-- **Other programs can see part of a large correction.** If one call corrects rows that
-  were saved far apart, a later write can bring only some of them to the files. Queries
-  of the library are right. Call `compact` after a large correction: when it returns,
-  the files have all of it.
-- **`open` does not notice every incomplete copy.** If `catalog/versions` is empty, the
-  database opens without tables. If a Parquet file is missing, only the queries that
-  need it fail. After restoring a copy, count the rows.
-- **`create_table_from_yaml` ignores `primary_key`.** Write
-  `row_id_strategy: !SingleColumn id` in the file, or use `TableBuilder`.
-- **After an upgrade from 0.5** call `flush_hot_buffer` on every table. Otherwise a row
-  that was still in the log, once corrected to a missing value, cannot be changed again
-  until the next flush.
-- **A crash can shorten the wait of `collect_garbage`.** It takes a crash in the fraction
-  of a millisecond when the manifest is replaced. If a program does not find a file, it
-  should read the manifest again.
-- **Names of tables.** Do not call a table like another one followed by `_`, such as
-  `pumps` and `pumps_`. When the first one has 95 times `chunk_rows` rows, which are 9.5
-  million with the default, the database no longer opens. Its files are still there, and
-  other programs can read them.
-
 ## When something goes wrong
 
 | The error says | What happened | What to do |
 |---|---|---|
 | `could not acquire lock` | the database is already open, in another program or in yours | open it once and share it between threads |
-| `already exists with a different configuration` | the table was created with other columns, or divided in another way | use the same definition, or a new table |
-| `missing catalog`, `missing WAL`, `table directory already in use` | part of the folder is missing | restore the whole copy |
+| `already exists with a different configuration` | the table was created with another definition. The error tells the first difference | use the same definition, or a new table |
+| `nearly every row … would have its own file` | the key is a text or several columns, and `chunk_rows` is small | leave `chunk_rows` out |
+| `table directory already in use` | there is already a folder with the name of the new table | use another name |
+| `Incomplete database` | a part is missing, damaged, or of another moment. The error tells which | restore the whole copy, or see [below](#a-part-of-the-database-is-missing) |
 | `the database uses format` | a newer version of the library wrote it | use that version |
 | `update moves __row_id`, `insert moves __row_id` | the new values belong to the file of another period or group | delete the row and save it again |
 | `would replace an existing ID`, `duplicate ID in hot buffer`, `duplicate __row_id` | the key is already there, or twice in the same call | give each key once, and use `insert` to replace a row |
 | `automatic flush failed` | the rows are saved, but `stream_inserter` could not write them to the Parquet files | do not save them again. Remove the cause, such as a full disk, and call `flush` |
+| `manifest.json is not up to date` | the files are written, but other programs still find the previous ones | remove the cause, such as a full disk, and repeat the call |
 | `no live row with __row_id` | the row does not exist, or has been deleted | read the identifiers again |
 | `null in required column` | the column was declared with `false` | fill the value |
 | `integer aggregate on a floating-point column` | `sum`, `min` and `max` are for integers | use `sum_f64`, `min_f64`, `max_f64` |
 | `unsupported filter` | the value does not have the type of the column | see [filters](#filters) |
 
-**Everything is slow, and there are thousands of small files.** The table is divided too
-finely, or its key is a text or several columns without `chunk_rows(u64::MAX)`. Create a
-new table as described in [the files](#the-files). Then read the rows of the old one with
-`select` and save them in the new one with `insert`.
+### Everything is slow, with thousands of small files
+
+The table is divided too finely. If its key is a text or several columns, and it was
+created before release 0.6.1, nearly every row has a file of its own. Create a new table as
+described in [the files](#the-files), read the rows of the old one with `select`, and save
+them in the new one with `insert`.
+
+### A part of the database is missing
+
+If you have no other copy, save the rows that remain. The Parquet files can be read without
+the library:
+
+```python
+import json
+from pathlib import Path
+import pandas as pd
+
+table = Path("db/measurements")
+files = json.loads((table / "manifest.json").read_text())["files"]
+found = [table / file["path"] for file in files if (table / file["path"]).exists()]
+data = pd.concat(pd.read_parquet(file) for file in found)
+data.to_parquet("remaining.parquet")
+```
+
+Then save them in a new database. What was only in the log is lost.

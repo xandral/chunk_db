@@ -46,7 +46,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .add_column("sensor", "Utf8", false)
             .add_column("value", "Float64", true)
             .with_composite_key_as_row_id(vec!["time", "sensor"])
-            .chunk_rows(u64::MAX) // always, with this kind of key
             .add_range_dimension("time", 3_600_000)
             .add_hash_dimension("sensor", 4)
             .build(),

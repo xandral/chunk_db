@@ -87,7 +87,8 @@ curl -fL 'https://archive.ics.uci.edu/static/public/447/condition+monitoring+of+
 "$d/venv/bin/python" benchmarks/comparison/run.py prepare "$d/uci.zip" "$d/input"
 ```
 
-**The archive of 25.2 million rows** is made of 24 copies of the input:
+**The archive of 25.2 million rows** is made of 24 copies of the input. The two programs
+compare every answer with the input, row by row:
 
 ```sh
 target/release/examples/archive_scale "$d/input/24-base.csv" "$d/chunkdb" 24
@@ -103,16 +104,18 @@ and the adaptive grid too. On Linux the library is `libcomparison.so`:
     --library target/release/examples/libcomparison.dylib --output "$d/live"
 ```
 
-The table above comes from its `immediate` mode, with one difference. The program
-leaves DuckDB in its default sync mode, which on macOS is less strict. For the
-table it was `FULL`, which `comparison/scale.py` shows how to set.
+The table above comes from its `immediate` mode. DuckDB syncs in its `FULL` mode, which on
+macOS is as strict as ChunkDB. SQLite appears twice: `sqlite` with its usual sync, which on
+macOS is weaker, and `sqlite_sync` with the strict one.
 
-**Abrupt exits.** This ends a process right after a confirmed write, reopens the
-database and compares every row:
+**Abrupt exits.** The first program ends a process right after a confirmed write, opens the
+database again and compares every row. The second kills a process that writes, 3,000 times and
+at random moments:
 
 ```sh
 "$d/venv/bin/python" benchmarks/comparison/recovery.py --work "$d" --data "$d/input" \
     --library target/release/examples/libcomparison.dylib --output "$d/recovery.csv"
+CHUNKDB_KILLS=1000 cargo test --release --test random_kills
 ```
 
 The data are by N. Helwig, E. Pignanelli and A. Schütze, *Condition Monitoring of
