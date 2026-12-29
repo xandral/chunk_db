@@ -142,9 +142,10 @@ class SQL:
             db.execute("SET jit=off")
             db.execute("SET max_parallel_workers_per_gather=1")
         else:
-            db = self.module.connect(str(self.path), config={"threads": 2})
+            # FULL also empties the cache of the disk on macOS, like ChunkDB does.
+            db = self.module.connect(str(self.path), config={"threads": 2, "fsync_mode": "FULL"})
             self.version = self.module.__version__
-            check(db.execute("SELECT current_setting('fsync_mode')").fetchone()[0] == "STANDARD", "fsync")
+            check(db.execute("SELECT current_setting('fsync_mode')").fetchone()[0] == "FULL", "fsync")
         return db
 
     def open(self, create):

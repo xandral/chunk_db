@@ -1,15 +1,20 @@
 //! Latency on a larger archive: copies of the 24-cycle trace, one after the
 //! other in time. `benchmarks/comparison/scale.py` runs the same operations on
-//! DuckDB, and benchmarks/README.md explains how to prepare the input.
+//! DuckDB, and benchmarks/README.md explains how to prepare the input. Both
+//! compare every answer with the trace, outside the measured time.
 //!
 //! cargo run --release --example archive_scale -- 24-base.csv WORK_DIR COPIES
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::{ArrayRef, Int64Array, UInt64Array};
+use arrow::array::{ArrayRef, AsArray, Int64Array, UInt64Array};
+use arrow::datatypes::Int64Type;
 use chunk_db::partitioning::i64_to_ordered_u64;
 use chunk_db::{ChunkDb, Filter, RecordBatch, TableBuilder};
 use futures::executor::block_on;
@@ -33,6 +38,52 @@ fn batch(rows: &[[i64; 4]], copy: i64, with_row_id: bool) -> RecordBatch {
         columns.push((name, Arc::new(Int64Array::from_iter_values(column(j)))));
     }
     RecordBatch::try_from_iter(columns).unwrap()
+}
+
+/// What a window must return: the rows of the trace from tick `start`, moved to
+/// their copy and corrected. The trace is in order of time, then of sensor.
+fn expected(
+    rows: &[[i64; 4]],
+    corrected: &HashSet<i64>,
+    start: i64,
+    ticks: i64,
+    sensor: Option<i64>,
+) -> Vec<[i64; 4]> {
+    let mut found = vec![];
+    for copy in start / SPAN..=(start + ticks - 1) / SPAN {
+        let from = start - copy * SPAN;
+        let first = rows.partition_point(|row| row[2] < from);
+        let last = rows.partition_point(|row| row[2] < from + ticks);
+        for &[id, of, tick, v] in &rows[first..last] {
+            if sensor.is_none_or(|sensor| sensor == of) {
+                let id = id + copy * SPAN * 32;
+                let v = v + i64::from(corrected.contains(&id));
+                found.push([id, of, tick + copy * SPAN, v]);
+            }
+        }
+    }
+    found
+}
+
+/// The rows of an answer, in order of ID.
+fn sorted(batches: &[RecordBatch]) -> Vec<[i64; 4]> {
+    let mut found = vec![];
+    for batch in batches {
+        let columns = COLUMNS.map(|name| batch[name].as_primitive::<Int64Type>());
+        found.extend((0..batch.num_rows()).map(|i| columns.map(|column| column.value(i))));
+    }
+    found.sort_unstable();
+    found
+}
+
+/// The size of a file, or of everything in a directory.
+fn bytes(path: &Path) -> u64 {
+    if path.is_dir() {
+        let entries = std::fs::read_dir(path).unwrap();
+        entries.map(|entry| bytes(&entry.unwrap().path())).sum()
+    } else {
+        path.metadata().unwrap().len()
+    }
 }
 
 /// Repeat an operation that returns the time it took.
@@ -59,10 +110,7 @@ fn main() {
         copies >= 3,
         "one hour does not fit in fewer than three copies"
     );
-    assert!(
-        !std::path::Path::new(path).exists(),
-        "{path} already exists"
-    );
+    assert!(!Path::new(path).exists(), "{path} already exists");
     let rows: Vec<[i64; 4]> = BufReader::new(File::open(input).unwrap())
         .lines()
         .map(|line| {
@@ -88,25 +136,23 @@ fn main() {
         }
     });
     db.collect_garbage(TABLE, Duration::ZERO).unwrap();
-    let files = db.live_chunk_files(TABLE).unwrap();
-    let chunks = std::path::Path::new(path).join(TABLE).join("chunks");
-    let bytes: u64 = files
-        .iter()
-        .map(|file| chunks.join(file).metadata().unwrap().len())
-        .sum();
+    let files = db.live_chunk_files(TABLE).unwrap().len();
     drop(db);
+    let mib = |bytes: u64| bytes as f64 / f64::from(1 << 20);
+    let chunks = Path::new(path).join(TABLE).join("chunks");
+    let (everything, parquet) = (mib(bytes(Path::new(path))), mib(bytes(&chunks)));
     let (open, db) = timed(|| ChunkDb::open(path).unwrap());
     println!(
-        "ChunkDB: {} rows, load {:.1} s, {:.1} MiB in {} files, open {:.0} ms",
+        "ChunkDB: {} rows, load {:.1} s, {everything:.1} MiB, \
+         of which {parquet:.1} in {files} Parquet files, open {:.0} ms",
         rows.len() as i64 * copies,
         load.as_secs_f64(),
-        bytes as f64 / f64::from(1 << 20),
-        files.len(),
         open.as_secs_f64() * 1e3
     );
 
     // Windows spread over the whole archive.
     let total = SPAN * copies;
+    let corrected = RefCell::new(HashSet::new());
     let window = |i: i64, ticks: i64, sensor: Option<i64>| {
         let start = i * 7_919_993 % (total - ticks);
         let mut filters = Filter::between("tick", start, start + ticks - 1).to_vec();
@@ -118,20 +164,24 @@ fn main() {
             }
             block_on(query.execute()).unwrap()
         });
-        // The slowest sensors have one sample per 100 ticks, the others more.
-        let found: usize = found.iter().map(RecordBatch::num_rows).sum();
-        assert!(found as i64 >= ticks / 100, "{found} rows in {ticks} ticks");
+        let expected = expected(&rows, &corrected.borrow(), start, ticks, sensor);
+        assert!(sorted(&found) == expected, "wrong rows from tick {start}");
         time
     };
     measure("10 s, all sensors", 200, |i| window(i, 1_000, None));
     measure("1 h, one sensor", 20, |i| window(i, 360_000, Some(3)));
+    let sum = rows.iter().map(|row| row[3]).sum::<i64>() * copies;
     measure("sum of everything", 5, |_| {
-        timed(|| block_on(db.select_all(TABLE).sum("v")).unwrap()).0
+        let (time, found) = timed(|| block_on(db.select_all(TABLE).sum("v")).unwrap());
+        assert_eq!(found, sum);
+        time
     });
     measure("correct 1 stored row", 40, |i| {
         let mut row = rows[(i as usize * 26_007) % rows.len()];
+        let copy = i * 7 % copies;
+        corrected.borrow_mut().insert(row[0] + copy * SPAN * 32);
         row[3] += 1;
-        let row = batch(&[row], i * 7 % copies, true);
+        let row = batch(&[row], copy, true);
         timed(|| db.update_rows(TABLE, &row).unwrap()).0
     });
     measure("append 73 rows", 60, |i| {

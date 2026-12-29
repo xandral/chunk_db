@@ -1,4 +1,4 @@
-"""The operations of examples/archive_scale.rs on DuckDB, synced as strictly.
+"""The operations and checks of examples/archive_scale.rs on DuckDB, synced as strictly.
 
 python scale.py 24-base.csv WORK_DIR COPIES [CHUNKDB_TABLE]
 
@@ -12,8 +12,11 @@ import sys
 import time
 
 import duckdb
+import pyarrow as pa
+import pyarrow.compute as pc
 
 SPAN = 144_000
+NAMES = ["id", "sensor", "tick", "v"]
 
 
 def timed(operation):
@@ -26,6 +29,21 @@ def measure(name, times, operation):
     times = sorted(operation(i) for i in range(times))
     ms = [times[(len(times) - 1) * percent // 100] for percent in (50, 95)]
     print(f"  {name:32s} p50 {ms[0]:8.2f} ms  p95 {ms[1]:8.2f} ms")
+
+
+def expected(trace, corrected, start, end, sensor):
+    """What a window must return: the rows of the trace, moved to their copy and corrected."""
+    copies = []
+    for copy in range(start // SPAN, (end - 1) // SPAN + 1):
+        moved = pa.table([pc.add(trace["id"], copy * SPAN * 32), trace["sensor"],
+                          pc.add(trace["tick"], copy * SPAN), trace["v"]], NAMES)
+        inside = pc.and_(pc.greater_equal(moved["tick"], start), pc.less(moved["tick"], end))
+        if sensor is not None:
+            inside = pc.and_(inside, pc.equal(moved["sensor"], sensor))
+        copies.append(moved.filter(inside))
+    rows = pa.concat_tables(copies)
+    changed = pc.is_in(rows["id"], pa.array(sorted(corrected), pa.int64()))
+    return rows.set_column(3, "v", pc.add(rows["v"], changed.cast(pa.int64())))
 
 
 def main():
@@ -41,6 +59,9 @@ def main():
     db.execute(f"CREATE TABLE samples ({names})")
     with open(source) as file:
         rows = [tuple(map(int, row)) for row in csv.reader(file)]
+    trace = pa.table([pa.array(column, pa.int64()) for column in zip(*rows)], NAMES)
+    total_v = sum(row[3] for row in rows) * copies
+    corrected = set()
 
     def load():
         types = "{'id': 'BIGINT', 'sensor': 'BIGINT', 'tick': 'BIGINT', 'v': 'BIGINT'}"
@@ -53,7 +74,7 @@ def main():
         db.execute("CHECKPOINT")
 
     seconds = timed(load) / 1e3
-    size = os.path.getsize(path) / 2**20
+    size = sum(file.stat().st_size for file in os.scandir(work)) / 2**20
     print(f"DuckDB {duckdb.__version__}: {len(rows) * copies} rows, load {seconds:.1f} s, {size:.1f} MiB")
     total = SPAN * copies
 
@@ -64,12 +85,22 @@ def main():
             query += f" AND sensor = {sensor}"
         found = []
         elapsed = timed(lambda: found.append(db.sql(query).to_arrow_table()))
-        assert found[0].num_rows >= ticks // 100
+        # The corrections are in the log of ChunkDB, not yet in its files.
+        changes = corrected if table == "samples" else ()
+        rows = expected(trace, changes, start, start + ticks, sensor)
+        assert found[0].sort_by("id").equals(rows), f"wrong rows from tick {start}"
+        return elapsed
+
+    def total_of(table):
+        found = []
+        elapsed = timed(lambda: found.extend(db.execute(f"SELECT sum(v) FROM {table}").fetchall()))
+        assert found == [(total_v,)]
         return elapsed
 
     def correct(i):
         row = rows[i * 26_007 % len(rows)]
         key = row[0] + i * 7 % copies * SPAN * 32
+        corrected.add(key)
         return timed(lambda: db.execute("UPDATE samples SET v = v + 1 WHERE id = ?", [key]).fetchall())
 
     def append(i):
@@ -78,10 +109,9 @@ def main():
         return timed(lambda: db.execute(query).fetchall())
 
     def reads(table):
-        query = f"SELECT sum(v) FROM {table}"
         measure("10 s, all sensors", 200, lambda i: window(i, 1_000, table=table))
         measure("1 h, one sensor", 20, lambda i: window(i, 360_000, 3, table))
-        measure("sum of everything", 5, lambda i: timed(lambda: db.execute(query).fetchall()))
+        measure("sum of everything", 5, lambda i: total_of(table))
 
     reads("samples")
     measure("correct 1 stored row", 40, correct)
