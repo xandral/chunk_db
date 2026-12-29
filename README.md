@@ -3,10 +3,9 @@
 **Save sensor measurements from a Rust program, correct them when you need to, and
 open them with any tool that reads Parquet.**
 
-ChunkDB is a library, so there is no server to install. It runs inside your program
-and keeps the data in a directory, as ordinary
-[Parquet](https://parquet.apache.org/) files: one for each period of time and group
-of sensors.
+ChunkDB is a library, so there is no server to install. It runs inside your program and
+keeps the data in a directory, as ordinary [Parquet](https://parquet.apache.org/) files:
+one for each period of time and group of sensors.
 
 ```mermaid
 flowchart LR
@@ -24,15 +23,13 @@ flowchart LR
 
 - **Keep what you save.** When a write returns, the data is on disk. If your program
   crashes, it is still there.
-- **Make corrections easy.** Sensors drift and fail. Any row can be changed or
-  deleted at any time.
+- **Make corrections easy.** Sensors drift and fail. Any row can be changed or deleted.
 - **Keep the data open.** Other programs read the files, even while yours is recording,
   and never find half of a change.
 - **Read only what is needed.** A query opens only the files that can contain its answer.
 
-ChunkDB does not replace a database. It has no SQL and no joins, and only one program
-at a time can write. For those, and for totals over the whole archive, open the same files
-with [DuckDB](https://duckdb.org).
+ChunkDB does not replace a database, and only one program at a time can write. For SQL,
+joins and totals over the whole archive, open the same files with [DuckDB](https://duckdb.org).
 
 ## Quickstart
 
@@ -194,6 +191,9 @@ have not been tested. Keep a copy of the data, and read the [limits](docs/guide.
 
 - [Guide](docs/guide.md): every feature, and what to do when something goes wrong
 - [Architecture](docs/architecture.md): how it works inside, and why
-- [Benchmarks](benchmarks/README.md): ChunkDB takes about a third of the space of DuckDB,
-  which reads faster. All the numbers, and how to repeat them
+- [Benchmarks](benchmarks/README.md): about a third of the space of DuckDB, but slower reads
 - [Changelog](CHANGELOG.md): what changed, and how to upgrade
+
+## License
+
+[MIT](LICENSE): you can use ChunkDB in any program, also a commercial one.

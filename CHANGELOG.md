@@ -58,6 +58,7 @@ thousands of times.
 - New errors: `ChunkDbError::Incomplete` and `ChunkDbError::Manifest`.
 - The database has format 2.
 - `Compactor` and the module `concurrency` are no longer public. Use `ChunkDb::compact`.
+- ChunkDB has a license, the [MIT one](LICENSE).
 
 ## 0.6 — December 2026
 
