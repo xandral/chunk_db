@@ -2,6 +2,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 
 use crate::write::batch_insert::BatchInserter;
+use crate::ChunkDbError;
 
 pub struct StreamConfig {
     pub buffer_capacity: usize,
@@ -52,7 +53,7 @@ impl StreamInserter {
             // could insert the same measurement with a second generated ID.
             return self
                 .flush()
-                .map_err(|source| crate::ChunkDbError::BufferedCommit {
+                .map_err(|source| ChunkDbError::BufferedCommit {
                     tx_id,
                     source: Box::new(source),
                 });
@@ -62,13 +63,19 @@ impl StreamInserter {
 
     /// Materialize the table's hot buffer to Parquet.
     pub fn flush(&mut self) -> crate::Result<Option<u64>> {
-        let version = self.inserter.flush_hot()?;
-        if version.is_some() {
+        let flushed = self.inserter.flush_hot();
+        let written = match &flushed {
+            Ok(version) => version.is_some(),
+            // The rows are in the files, only the list of files is behind.
+            Err(ChunkDbError::Manifest { .. }) => self.buffered_rows > 0,
+            Err(_) => return flushed,
+        };
+        if written {
             self.total_flushed += self.buffered_rows as u64;
             self.flush_count += 1;
         }
         self.buffered_rows = 0;
-        Ok(version)
+        flushed
     }
 
     pub fn close(mut self) -> crate::Result<Option<u64>> {

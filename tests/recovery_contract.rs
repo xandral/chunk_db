@@ -312,7 +312,7 @@ async fn an_incomplete_copy_is_refused_and_can_be_completed() {
         ("table \"a\" is missing", Box::new(|to| {
             fs::remove_dir_all(to.join("a/chunks")).unwrap();
         })),
-        (file, Box::new(|to| fs::remove_file(to.join(file)).unwrap())),
+        ("parquet is missing or cut", Box::new(|to| fs::remove_file(to.join(file)).unwrap())),
         ("and 3 more files are missing or cut", Box::new(|to| {
             fs::remove_dir_all(to.join("a/chunks")).unwrap();
             fs::create_dir(to.join("a/chunks")).unwrap();

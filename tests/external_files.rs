@@ -2,6 +2,7 @@
 //! directly. These tests read them without the library's query path.
 use arrow::array::{ArrayRef, AsArray, Int64Array, UInt64Array};
 use arrow::datatypes::{Int64Type, UInt64Type};
+use chunk_db::write::StreamConfig;
 use chunk_db::{ChunkDb, ChunkDbError, RecordBatch, TableBuilder};
 use futures::executor::block_on;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
@@ -199,13 +200,25 @@ fn a_list_that_cannot_be_updated_is_reported_and_loses_no_listed_file() {
     assert_eq!(internal(&db), [(0, 10), (1, 2), (2, 3)]);
     assert_eq!(db.patch_log().total_entries(), 0);
     assert_eq!(listed(&root), before);
+    // A stream knows that its rows are in the files.
+    let mut stream = db.stream_inserter(T, StreamConfig { buffer_capacity: 2 }).unwrap();
+    stream.write(&batch(&[(3, 4)])).unwrap();
+    let full = stream.write(&batch(&[(4, 5)])).unwrap_err();
+    assert!(matches!(full, ChunkDbError::BufferedCommit { .. }), "{full}");
+    assert_eq!((stream.total_flushed_rows(), stream.buffered_rows()), (2, 0));
+    assert!(stream.flush().is_err());
+    assert_eq!((stream.total_flushed_rows(), stream.flush_count()), (2, 1));
+    let rows = [(0, 10), (1, 2), (2, 3), (3, 4), (4, 5)];
+    assert_eq!(internal(&db), rows);
     assert!(db.collect_garbage(T, Duration::ZERO).is_err());
     assert_eq!(read(&before), [(0, 1)]);
     // Repeating the call repairs the list.
     std::fs::remove_dir(&obstacle).unwrap();
+    assert_eq!(stream.close().unwrap(), None);
+    assert_eq!(read(&listed(&root)), rows);
     assert_eq!(db.compact(T).unwrap().chunks_compacted, 0);
     assert_eq!(read(&listed(&root)), internal(&db));
-    assert_eq!(db.collect_garbage(T, Duration::ZERO).unwrap().files_removed, 3);
+    assert_eq!(db.collect_garbage(T, Duration::ZERO).unwrap().files_removed, 4);
     assert_eq!(read(&listed(&root)), internal(&db));
 }
 
@@ -292,143 +305,149 @@ fn listed_ledger(root: &Path) -> Ledger {
 /// the rows as they were some calls ago, but never a part of a call.
 #[test]
 fn other_programs_see_each_call_whole() {
+    std::thread::scope(|threads| {
+        for (seed, max_cell_rows, partitioned) in [
+            (1, None, false),
+            (2, None, true),
+            (3, Some(5), false),
+            (4, Some(5), true),
+            (5, Some(2), true),
+        ] {
+            threads.spawn(move || check_whole_calls(seed, max_cell_rows, partitioned));
+        }
+    });
+}
+
+fn check_whole_calls(seed: u64, max_cell_rows: Option<u64>, partitioned: bool) {
     const PAIRS: u64 = 40;
     // Four pairs have their first rows in the same row bucket, and the second
     // ones in another, whatever the configuration.
     let first = |pair: i64| ((pair / 4) << 21) + pair % 4;
     let second = |pair: i64| first(pair) + (1 << 40);
-    for (seed, max_cell_rows, partitioned) in [
-        (1, None, false),
-        (2, None, true),
-        (3, Some(5), false),
-        (4, Some(5), true),
-        (5, Some(2), true),
-    ] {
-        let mut state: u64 = seed;
-        let mut random = move |n: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) % n
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let path = root.to_str().unwrap();
-        let mut db = ChunkDb::open(path).unwrap();
-        let mut table = TableBuilder::new(T, path)
-            .add_column("id", "Int64", false)
-            .add_column("time", "Int64", false)
-            .add_column("sensor", "Int64", false)
-            .add_column("v", "Int64", false)
-            .chunk_rows(8)
-            .with_primary_key_as_row_id("id")
-            .add_column_group(vec!["id", "time", "sensor"])
-            .add_column_group(vec!["v"]);
-        if partitioned {
-            table = table.add_range_dimension("time", 40).add_hash_dimension("sensor", 2);
-        }
-        if let Some(rows) = max_cell_rows {
-            table = table.chunk_rows(1 << 20).max_cell_rows(rows);
-        }
-        db.create_table(table.build()).unwrap();
-        let key = |id: i64| id as u64 ^ (1 << 63);
-        let ids = |pairs: &BTreeSet<i64>| -> Vec<i64> {
-            pairs.iter().flat_map(|&pair| [first(pair), second(pair)]).collect()
-        };
-        let rows = |pairs: &BTreeSet<i64>, call: i64| {
-            let column = |values: &dyn Fn(i64) -> [i64; 2]| -> ArrayRef {
-                Arc::new(Int64Array::from_iter_values(pairs.iter().flat_map(|&pair| values(pair))))
-            };
-            let row_ids = UInt64Array::from_iter_values(ids(pairs).into_iter().map(key));
-            RecordBatch::try_from_iter([
-                ("__row_id", Arc::new(row_ids) as _),
-                ("id", column(&|pair| [first(pair), second(pair)])),
-                ("time", column(&|pair| [10 * pair; 2])),
-                ("sensor", column(&|pair| [pair % 3; 2])),
-                ("v", column(&|_| [call, -call])),
-            ])
-            .unwrap()
-        };
-
-        // What the calls wrote, the pairs of each one, and its last deletion.
-        let mut model = Ledger::new();
-        let mut calls: Vec<BTreeSet<i64>> = vec![BTreeSet::new()];
-        let mut deleted = BTreeMap::new();
-        let mut before = Ledger::new();
-        for step in 0..150 {
-            let call = calls.len() as i64;
-            let mut pairs: BTreeSet<_> =
-                (0..1 + random(4)).map(|_| random(PAIRS) as i64).collect();
-            let present = random(3) > 0;
-            pairs.retain(|&pair| model.contains_key(&first(pair)) == present);
-            let action = random(14);
-            match action {
-                _ if pairs.is_empty() => {}
-                0..=3 if present => drop(db.update_rows(T, &rows(&pairs, call)).unwrap()),
-                4..=5 if present => {
-                    let ids: Vec<_> = ids(&pairs).into_iter().map(key).collect();
-                    db.delete_rows(T, &ids).unwrap();
-                }
-                0..=5 => drop(db.insert_buffered(T, &rows(&pairs, call)).unwrap()),
-                // Direct inserts also replace the rows with the same ID.
-                6..=7 => drop(db.insert(T, &rows(&pairs, call)).unwrap()),
-                _ => pairs.clear(),
-            }
-            match action {
-                8..=9 => drop(db.flush_hot_buffer(T).unwrap()),
-                10 => drop(db.compact(T).unwrap()),
-                11 => drop(db.rebalance(T).unwrap()),
-                12 => drop(db.collect_garbage(T, Duration::ZERO).unwrap()),
-                13 => {
-                    drop(db);
-                    db = ChunkDb::open(path).unwrap();
-                }
-                _ => {}
-            }
-            let delete = present && (4..=5).contains(&action);
-            for &pair in &pairs {
-                if delete {
-                    deleted.insert(pair, call);
-                    model.remove(&first(pair));
-                    model.remove(&second(pair));
-                } else {
-                    model.insert(first(pair), call);
-                    model.insert(second(pair), -call);
-                }
-            }
-            calls.push(if delete { BTreeSet::new() } else { pairs });
-
-            let context = format!("seed {seed}, step {step}, action {action}");
-            let listed = listed_ledger(&root);
-            for pair in 0..PAIRS as i64 {
-                let seen = listed.get(&first(pair)).copied();
-                let other = listed.get(&second(pair)).map(|v| -v);
-                assert_eq!(seen, other, "{context}: half of pair {pair}");
-                if let (Some(old), Some(new)) = (before.get(&first(pair)), seen) {
-                    assert!(new >= *old, "{context}: pair {pair} went back");
-                }
-                // The other pairs of the call that wrote this one have it too,
-                // unless a later call has changed or deleted them.
-                let Some(call) = seen else { continue };
-                for other in &calls[call as usize] {
-                    let gone = deleted.get(other).is_some_and(|&later| later > call);
-                    let reached = listed.get(&first(*other)).map_or(gone, |&value| value >= call);
-                    assert!(reached, "{context}: call {call} reached {pair} but not {other}");
-                }
-            }
-            if action == 10 {
-                assert_eq!(listed, model, "{context}");
-            }
-            before = listed;
-
-            let mut found = Ledger::new();
-            for batch in block_on(db.select(&["id", "v"]).from(T).execute()).unwrap() {
-                let column = |name| batch[name].as_primitive::<Int64Type>().values().to_vec();
-                for (id, value) in column("id").into_iter().zip(column("v")) {
-                    assert_eq!(found.insert(id, value), None, "{context}: {id} read twice");
-                }
-            }
-            assert_eq!(found, model, "{context}");
-        }
-        db.compact(T).unwrap();
-        assert_eq!(listed_ledger(&root), model);
+    let mut state: u64 = seed;
+    let mut random = move |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.to_str().unwrap();
+    let mut db = ChunkDb::open(path).unwrap();
+    let mut table = TableBuilder::new(T, path)
+        .add_column("id", "Int64", false)
+        .add_column("time", "Int64", false)
+        .add_column("sensor", "Int64", false)
+        .add_column("v", "Int64", false)
+        .chunk_rows(8)
+        .with_primary_key_as_row_id("id")
+        .add_column_group(vec!["id", "time", "sensor"])
+        .add_column_group(vec!["v"]);
+    if partitioned {
+        table = table.add_range_dimension("time", 40).add_hash_dimension("sensor", 2);
     }
+    if let Some(rows) = max_cell_rows {
+        table = table.chunk_rows(1 << 20).max_cell_rows(rows);
+    }
+    db.create_table(table.build()).unwrap();
+    let key = |id: i64| id as u64 ^ (1 << 63);
+    let ids = |pairs: &BTreeSet<i64>| -> Vec<i64> {
+        pairs.iter().flat_map(|&pair| [first(pair), second(pair)]).collect()
+    };
+    let rows = |pairs: &BTreeSet<i64>, call: i64| {
+        let column = |values: &dyn Fn(i64) -> [i64; 2]| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(pairs.iter().flat_map(|&pair| values(pair))))
+        };
+        let row_ids = UInt64Array::from_iter_values(ids(pairs).into_iter().map(key));
+        RecordBatch::try_from_iter([
+            ("__row_id", Arc::new(row_ids) as _),
+            ("id", column(&|pair| [first(pair), second(pair)])),
+            ("time", column(&|pair| [10 * pair; 2])),
+            ("sensor", column(&|pair| [pair % 3; 2])),
+            ("v", column(&|_| [call, -call])),
+        ])
+        .unwrap()
+    };
+
+    // What the calls wrote, the pairs of each one, and its last deletion.
+    let mut model = Ledger::new();
+    let mut calls: Vec<BTreeSet<i64>> = vec![BTreeSet::new()];
+    let mut deleted = BTreeMap::new();
+    let mut before = Ledger::new();
+    for step in 0..150 {
+        let call = calls.len() as i64;
+        let mut pairs: BTreeSet<_> =
+            (0..1 + random(4)).map(|_| random(PAIRS) as i64).collect();
+        let present = random(3) > 0;
+        pairs.retain(|&pair| model.contains_key(&first(pair)) == present);
+        let action = random(14);
+        match action {
+            _ if pairs.is_empty() => {}
+            0..=3 if present => drop(db.update_rows(T, &rows(&pairs, call)).unwrap()),
+            4..=5 if present => {
+                let ids: Vec<_> = ids(&pairs).into_iter().map(key).collect();
+                db.delete_rows(T, &ids).unwrap();
+            }
+            0..=5 => drop(db.insert_buffered(T, &rows(&pairs, call)).unwrap()),
+            // Direct inserts also replace the rows with the same ID.
+            6..=7 => drop(db.insert(T, &rows(&pairs, call)).unwrap()),
+            _ => pairs.clear(),
+        }
+        match action {
+            8..=9 => drop(db.flush_hot_buffer(T).unwrap()),
+            10 => drop(db.compact(T).unwrap()),
+            11 => drop(db.rebalance(T).unwrap()),
+            12 => drop(db.collect_garbage(T, Duration::ZERO).unwrap()),
+            13 => {
+                drop(db);
+                db = ChunkDb::open(path).unwrap();
+            }
+            _ => {}
+        }
+        let delete = present && (4..=5).contains(&action);
+        for &pair in &pairs {
+            if delete {
+                deleted.insert(pair, call);
+                model.remove(&first(pair));
+                model.remove(&second(pair));
+            } else {
+                model.insert(first(pair), call);
+                model.insert(second(pair), -call);
+            }
+        }
+        calls.push(if delete { BTreeSet::new() } else { pairs });
+
+        let context = format!("seed {seed}, step {step}, action {action}");
+        let listed = listed_ledger(&root);
+        for pair in 0..PAIRS as i64 {
+            let seen = listed.get(&first(pair)).copied();
+            let other = listed.get(&second(pair)).map(|v| -v);
+            assert_eq!(seen, other, "{context}: half of pair {pair}");
+            if let (Some(old), Some(new)) = (before.get(&first(pair)), seen) {
+                assert!(new >= *old, "{context}: pair {pair} went back");
+            }
+            // The other pairs of the call that wrote this one have it too,
+            // unless a later call has changed or deleted them.
+            let Some(call) = seen else { continue };
+            for other in &calls[call as usize] {
+                let gone = deleted.get(other).is_some_and(|&later| later > call);
+                let reached = listed.get(&first(*other)).map_or(gone, |&value| value >= call);
+                assert!(reached, "{context}: call {call} reached {pair} but not {other}");
+            }
+        }
+        if action == 10 {
+            assert_eq!(listed, model, "{context}");
+        }
+        before = listed;
+
+        let mut found = Ledger::new();
+        for batch in block_on(db.select(&["id", "v"]).from(T).execute()).unwrap() {
+            let column = |name| batch[name].as_primitive::<Int64Type>().values().to_vec();
+            for (id, value) in column("id").into_iter().zip(column("v")) {
+                assert_eq!(found.insert(id, value), None, "{context}: {id} read twice");
+            }
+        }
+        assert_eq!(found, model, "{context}");
+    }
+    db.compact(T).unwrap();
+    assert_eq!(listed_ledger(&root), model);
 }

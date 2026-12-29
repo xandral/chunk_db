@@ -166,11 +166,12 @@ impl Manifest {
         let mut damaged = current.files.iter().zip(checked).filter(|(_, complete)| !complete);
         if let Some((first, _)) = damaged.next() {
             let others = match damaged.count() {
-                0 => String::new(),
-                count => format!(" and {count} more files"),
+                0 => " is".to_string(),
+                1 => " and 1 more file are".to_string(),
+                count => format!(" and {count} more files are"),
             };
             return Err(ChunkDbError::Incomplete(format!(
-                "{}{others} are missing or cut",
+                "{}{others} missing or cut",
                 dir.join(&first.path).display()
             )));
         }
