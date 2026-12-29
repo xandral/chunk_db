@@ -332,9 +332,10 @@ Found in December 2026 and not corrected yet.
 - **A crash can shorten the wait of `collect_garbage`.** It takes a crash in the fraction
   of a millisecond when the manifest is replaced. If a program does not find a file, it
   should read the manifest again.
-- **Names of tables.** Do not call a table like another one followed by `__`, such as
-  `pumps` and `pumps__backup`, together with `chunk_rows(1)` or more than 65,536 groups.
-  A row could be lost. With the settings of this guide it cannot happen.
+- **Names of tables.** Do not call a table like another one followed by `_`, such as
+  `pumps` and `pumps_`. When the first one has 95 times `chunk_rows` rows, which are 9.5
+  million with the default, the database no longer opens. Its files are still there, and
+  other programs can read them.
 
 ## When something goes wrong
 
