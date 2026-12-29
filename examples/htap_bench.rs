@@ -1,4 +1,4 @@
-//! One transactional client and a concurrent analytic client. See examples/README.md.
+//! One transactional client and a concurrent analytic client. See benchmarks/README.md.
 use clap::{Parser, ValueEnum};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};

@@ -1,25 +1,22 @@
-//! The examples of the README in one program, which checks their results.
+//! The practical examples of the README in one program, which checks them.
 //!
 //! cargo run --example sensor_archive
 
-use arrow::array::{ArrayRef, AsArray, Float64Array, Int64Array, StringArray};
-use arrow::datatypes::UInt64Type;
-use chunk_db::write::{AutoCompactionConfig, StreamConfig};
+use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
+use arrow::compute::kernels::numeric::sub;
+use chunk_db::write::StreamConfig;
 use chunk_db::{ChunkDb, Filter, RecordBatch, TableBuilder};
 use futures::executor::block_on;
 use std::sync::Arc;
-use std::time::Duration;
 
-/// Rows of (time in milliseconds, sensor, value).
+/// Rows of time (in milliseconds), sensor and value, as an Arrow table.
 fn batch(rows: &[(i64, &str, f64)]) -> chunk_db::Result<RecordBatch> {
-    let time = Int64Array::from_iter_values(rows.iter().map(|row| row.0));
-    let sensor = StringArray::from_iter_values(rows.iter().map(|row| row.1));
-    let value = Float64Array::from_iter_values(rows.iter().map(|row| row.2));
-    Ok(RecordBatch::try_from_iter([
-        ("time", Arc::new(time) as ArrayRef),
-        ("sensor", Arc::new(sensor) as ArrayRef),
-        ("value", Arc::new(value) as ArrayRef),
-    ])?)
+    let columns: [(&str, ArrayRef); 3] = [
+        ("time", Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0)))),
+        ("sensor", Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1)))),
+        ("value", Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2)))),
+    ];
+    Ok(RecordBatch::try_from_iter(columns)?)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,69 +34,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build(),
     )?;
 
-    // Every write is synced to the disk. The rows move to the Parquet files
+    // Every write is saved at once. The rows also go to the Parquet files,
     // every 10,000 and at the end.
     let config = StreamConfig { buffer_capacity: 10_000 };
     let mut recorder = db.stream_inserter("measurements", config)?;
-    for second in 0..60 {
+    for second in 0..600 {
         let time = second * 1000;
-        recorder.write(&batch(&[(time, "pump", 20.5), (time, "valve", 1.0)])?)?;
+        recorder.write(&batch(&[(time, "pump", 22.5), (time, "valve", 1.0)])?)?;
     }
     recorder.close()?;
 
-    // One impossible reading, and one of a sensor that was being tested.
-    db.insert_buffered("measurements", &batch(&[(60_000, "pump", 999.0)])?)?;
-    db.insert_buffered("measurements", &batch(&[(60_000, "test", 0.0)])?)?;
+    // The pump stopped after eight minutes. Read the five minutes before.
+    let stop = 480_000;
+    let before = || {
+        db.select(&["time", "value"])
+            .from("measurements")
+            .filter(Filter::eq("sensor", "pump"))
+            .filter(Filter::between("time", stop - 300_000, stop))
+    };
+    let rows = block_on(before().execute())?; // a list of Arrow tables
+    let highest = block_on(before().max_f64("value"))?;
 
-    // Read the wrong rows with their identifier, `__row_id`.
+    let found: usize = rows.iter().map(RecordBatch::num_rows).sum();
+    println!("before the stop: {found} values, highest {highest:?}");
+    assert_eq!((found, highest), (301, Some(22.5)));
+
+    // Since the second minute the pump sensor reads 2 degrees too high.
     let wrong = db
         .select(&["__row_id", "time", "sensor", "value"])
         .from("measurements")
         .filter(Filter::eq("sensor", "pump"))
-        .filter(Filter::gt("value", 100.0));
+        .filter(Filter::gte("time", 120_000));
     for rows in block_on(wrong.execute())? {
-        // Write them back whole, with the new value.
+        // Give the rows back whole: `__row_id` tells which ones to replace.
         let mut columns = rows.columns().to_vec();
-        columns[3] = Arc::new(Float64Array::from(vec![20.5; rows.num_rows()]));
+        columns[3] = sub(&columns[3], &Float64Array::new_scalar(2.0))?;
         db.update_rows("measurements", &RecordBatch::try_new(rows.schema(), columns)?)?;
     }
+    db.compact("measurements")?; // other programs now see the new values
 
-    // Deleting takes the identifiers alone.
-    let test = db.select(&["__row_id"]).from("measurements").filter(Filter::eq("sensor", "test"));
-    for rows in block_on(test.execute())? {
-        db.delete_rows("measurements", rows["__row_id"].as_primitive::<UInt64Type>().values())?;
-    }
-
-    // Two sensors in one hour, and only the columns that are needed.
-    let hour = db
-        .select(&["time", "value"])
-        .from("measurements")
-        .filter(Filter::between("time", 0, 3_600_000))
-        .filter(Filter::eq("sensor", "pump").or(Filter::eq("sensor", "valve")));
-    let mut found = 0;
-    for rows in block_on(hour.execute())? {
-        found += rows.num_rows();
-    }
-
-    // Totals of a floating-point column. For integers: `sum`, `min` and `max`.
-    let pump = || db.select_all("measurements").filter(Filter::eq("sensor", "pump"));
-    let average = block_on(pump().avg("value"))?;
-    let highest = block_on(pump().max_f64("value"))?;
-
-    println!("{found} rows, pump: average {average}, highest {highest:?}");
-    assert_eq!((found, average, highest), (121, 20.5, Some(20.5)));
-
-    // Write what is buffered or corrected into the Parquet files, then remove
-    // the files that were replaced more than an hour ago.
-    db.compact("measurements")?;
-    db.collect_garbage("measurements", Duration::from_secs(3600))?;
-
-    // Or compact in the background, whenever enough changes are waiting.
-    let compaction = db.start_auto_compaction("measurements", AutoCompactionConfig::default());
-    assert_eq!(compaction.last_error(), None);
-
-    // The files that other programs can read now.
-    println!("{}", std::fs::read_to_string(dir.path().join("measurements/manifest.json"))?);
-    assert_eq!(block_on(db.select_all("measurements").count())?, 121);
+    let pump = |value| {
+        let pump = db.select_all("measurements").filter(Filter::eq("sensor", "pump"));
+        block_on(pump.filter(Filter::eq("value", value)).count())
+    };
+    let (as_read, corrected) = (pump(22.5)?, pump(20.5)?);
+    println!("pump: {as_read} values as they were read, {corrected} corrected");
+    assert_eq!((as_read, corrected), (120, 480));
     Ok(())
 }

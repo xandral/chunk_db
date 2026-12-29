@@ -16,8 +16,8 @@ end of the process.
 
 - `manifest.json` in every table lists its current files, for other programs.
 - Filters on floating-point columns, `sum_f64`, `min_f64` and `max_f64`.
-- The `FORMAT` file. The library refuses a database newer than itself, or an
-  incomplete copy, without changing it.
+- The `FORMAT` file. The library refuses a database newer than itself, and a copy
+  without its catalog or its log.
 
 ### Changed
 

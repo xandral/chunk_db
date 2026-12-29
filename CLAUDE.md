@@ -9,7 +9,8 @@ in open Parquet files. A table is a grid of files, addressed by row identifier, 
 window, group of sensors and column group, so that queries can skip most of them.
 
 **Read `docs/architecture.md` first.** It is the reference for how the engine works
-and why, and ends with a map of the source.
+and why, and ends with a map of the source. `docs/guide.md` is the reference for how the
+library is used, and lists its known problems.
 
 ## Commands
 
@@ -19,7 +20,7 @@ cargo test                                # unit, integration, crash and README 
 cargo test NAME                           # tests whose name contains NAME
 cargo test --test engine_contract         # one file of tests/
 cargo clippy --lib --tests -- -D warnings # as in CI
-cargo run --example quickstart            # also sensor_archive, playground
+cargo run --example quickstart            # also sensor_archive, guide, playground
 ```
 
 The tests do not need DuckDB. Only the `duckdb-benchmark` feature compiles it, and the
@@ -67,27 +68,31 @@ first build is very slow. `benchmarks/README.md` has the benchmark commands.
 
 ## Direction
 
-Release 0.6 made the engine robust. A trial with real measurements comes before new
-engine work. `docs/architecture.md` lists what could follow, with a link to the older
-design proposal.
+Release 0.6 made the engine robust. Its known problems and a trial with real
+measurements come before new engine work. `docs/architecture.md` lists what could follow,
+with a link to the older design proposal.
 
 ## Documentation
 
-Documents are in English, short, and written for people who do not know the code. There
-are six, and each fact has one place:
+Documents are in English and written for people who do not know the code: short
+sentences, common words, every term explained where it first appears. There are six, and
+each fact has one place:
 
 | File | Content |
 |---|---|
-| `README.md` | what it is for, quickstart, examples, limits |
-| `docs/architecture.md` | how it works and why |
+| `README.md` | goals, quickstart, usage at a glance, practical examples. Keep it under 200 lines |
+| `docs/guide.md` | everything a user needs: every feature, limits, known problems, errors |
+| `docs/architecture.md` | how it works inside and why. Part 1 can be read by anyone |
 | `CHANGELOG.md` | what changed, how to upgrade |
-| `benchmarks/README.md` | results, their conditions, how to repeat them |
-| `examples/README.md` | the programs that can be run |
+| `benchmarks/README.md` | results, their conditions, how to repeat them, old experiments |
 | `CLAUDE.md` | this file |
 
 - Do not add reports, reviews or plans as new files. Put the conclusion in one of these.
-- The Rust code in `README.md` is copied from `examples/quickstart.rs` and
-  `examples/sensor_archive.rs`, and `tests/readme.rs` checks it: change both.
+- Do not promise what the code does not do. When a known problem is corrected, remove it
+  from the guide.
+- The Rust code in `README.md` and `docs/guide.md` is copied from `quickstart.rs`,
+  `sensor_archive.rs` and `guide.rs` in `examples/`. `tests/readme.rs` checks it: change
+  both.
 
 ## Conventions
 

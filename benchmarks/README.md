@@ -1,8 +1,15 @@
 # Benchmarks
 
+What ChunkDB can do today, next to DuckDB, and how to measure it again.
+
 [Results](#results) · [Repeat them](#repeat-them) ·
 [Add SQLite and PostgreSQL](#add-sqlite-and-postgresql) ·
-[Try different grids](#try-different-grids)
+[Try different grids](#try-different-grids) · [Experiments](#experiments)
+
+**In short:** ChunkDB takes about a third of the space, saves new rows a little faster and
+keeps the files open to other programs. A DuckDB database corrects and reads faster, above
+all long periods and totals. On the files of ChunkDB the two complete each other: ChunkDB is
+faster on short periods, DuckDB on totals.
 
 ## Results
 
@@ -13,18 +20,32 @@ the archive is large enough. "Before" is the code that preceded release 0.6.
 
 ### An archive of 25.2 million rows
 
-Medians. A range covers repeated runs.
+Medians. A range covers repeated runs. The size counts the data files: the catalog and
+the log add less than 1 MiB.
 
 | | Before | ChunkDB 0.6 | DuckDB |
 |---|---:|---:|---:|
 | Size on disk | 377 MiB | **53 MiB** | 144 MiB |
 | Add 73 measurements | 13.0 ms | **5.0 ms** | 6.9 ms |
 | Correct one measurement | 18.0 ms | 7.0 ms | **4.0 ms** |
-| Read 10 seconds of all sensors | 1.6 ms | 0.8–1.0 ms | **0.6 ms** |
-| The same with pending corrections | 28.9 ms | 1.1–1.2 ms | **0.6–0.7 ms** |
-| Read 1 hour of one sensor | 76 ms | 38–40 ms | **6.1 ms** |
-| Sum everything | 292 ms | 154–174 ms | **6.0–6.5 ms** |
-| Import | 17.6 s | 15–16 s | **3.3 s** |
+| Read 10 seconds of all sensors | 1.6 ms | 0.8–1.0 ms | **0.6–0.8 ms** |
+| The same with pending corrections | 28.9 ms | 1.0–1.2 ms | **0.6–0.9 ms** |
+| Read 1 hour of one sensor | 76 ms | 38–41 ms | **6.1–6.7 ms** |
+| Sum everything | 292 ms | 154–174 ms | **6.0–6.8 ms** |
+| Import | 17.6 s | 15–16 s | **3.4 s** |
+
+### DuckDB on the files of ChunkDB
+
+The same archive, when DuckDB reads the Parquet files of ChunkDB instead of its own.
+
+| | ChunkDB | DuckDB |
+|---|---:|---:|
+| Read 10 seconds of all sensors | **0.8–1.0 ms** | 41 ms |
+| Read 1 hour of one sensor | **38–41 ms** | 60–64 ms |
+| Sum everything | 154–174 ms | **65 ms** |
+
+For a short period DuckDB looks into all the 159 files, while ChunkDB already knows which
+ones to open.
 
 ### Recording, correcting and reading together
 
@@ -40,7 +61,8 @@ queue. The ranges go from the best to the worst trial.
 
 ### How to read them
 
-- **DuckDB reads faster**, above all long periods. Its totals are 25 times faster.
+- **A DuckDB database reads faster**, above all long periods. Its totals are 25 times
+  faster.
 - **The size depends on the data.** These sensors have few distinct values, which
   compress well. One million rows take 2.4 MiB, against 6.3 of DuckDB.
 - **A primary key makes a DuckDB file much larger**: 42 MiB for the same million
@@ -69,7 +91,8 @@ curl -fL 'https://archive.ics.uci.edu/static/public/447/condition+monitoring+of+
 
 ```sh
 target/release/examples/archive_scale "$d/input/24-base.csv" "$d/chunkdb" 24
-"$d/venv/bin/python" benchmarks/comparison/scale.py "$d/input/24-base.csv" "$d/duckdb" 24
+"$d/venv/bin/python" benchmarks/comparison/scale.py "$d/input/24-base.csv" "$d/duckdb" 24 \
+    "$d/chunkdb/samples"
 ```
 
 **Recording, correcting and reading** takes about nine minutes, and compares SQLite
@@ -150,5 +173,31 @@ These programs use invented data and compare grids with each other:
 The scripts write a report with charts in a new directory. `quick` takes 10–20
 minutes and needs GNU `sed`, so it runs on Linux.
 
-The other Python files here belong to the
-[experiments](../examples/README.md#experiments).
+## Experiments
+
+They answered the questions that shaped the
+[architecture](../docs/architecture.md#why-it-is-like-this). You do not need them to use
+the library. The
+[original reports](https://github.com/xandral/chunk_db/tree/1c1e85ae7893536c99c7932083d75f471d9b529a/docs),
+in Italian, have the methods and the data.
+
+| Program in `examples/` | Question | Answer |
+|---|---|---|
+| `decisive_layout_benchmark` | A grid of files, or a single sorted file? | The grid is faster for one sensor, the single file for a period of all sensors. A grid that is too fine is the slowest |
+| `hybrid_grid` | Dense arrays in full cells and B-trees in sparse ones? | No. A single compact layout saves at least as much memory |
+| `telemetry_replay` | Open a cell into an array while it receives many writes? | Not when the values are in order of time |
+| `telemetry` | Periods that follow the density of the data? | Close to the best order for every query, but slower than DuckDB's own files |
+| `htap_atomic`, `htap_counterexamples`, `htap_bench` | Are reads right while others write, and after an abrupt exit? | They found errors that have been corrected. With `--strict` the first two fail if one returns |
+| `htap_flush` | Where does the time of a correction go? | Into writing the waiting rows to Parquet, which corrections no longer do |
+
+Run them with `cargo run --release --example NAME`. `htap_bench` and `telemetry_replay` want
+the folder of the original recordings. This continues the commands [above](#repeat-them):
+
+```sh
+unzip -q "$d/uci.zip" -d "$d/uci"
+cargo run --release --example telemetry_replay -- "$d/uci"
+```
+
+`htap_flush` wants `$d/input`. `telemetry` creates its own data: `-- --help` lists its
+commands, and [`telemetry/service.py`](../examples/telemetry/service.py) is a small local
+HTTP service around it. The other Python files in this folder belong to these experiments.

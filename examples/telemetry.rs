@@ -1,4 +1,4 @@
-//! Repack one sensor recording into standard Parquet row groups. See examples/README.md.
+//! Repack one sensor recording into standard Parquet row groups. See benchmarks/README.md.
 #[path = "telemetry/demo.rs"]
 mod demo;
 

@@ -129,7 +129,9 @@ fn build_table_state(version_catalog: &VersionCatalog, config: TableConfig) -> R
 
 impl ChunkDb {
     /// Open or create a ChunkDB instance. Fails, without changing anything, on
-    /// a database written in a more recent format or restored in part.
+    /// a database written in a more recent format. A copy without its catalog
+    /// or its log is refused too, but a missing Parquet file is only found by
+    /// the queries that need it.
     pub fn open(base_path: &str) -> Result<Self> {
         let base_path = PathBuf::from(base_path);
         create_dirs(&base_path)?;

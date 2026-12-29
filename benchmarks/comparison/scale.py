@@ -1,8 +1,12 @@
 """The operations of examples/archive_scale.rs on DuckDB, synced as strictly.
 
-python scale.py 24-base.csv WORK_DIR COPIES
+python scale.py 24-base.csv WORK_DIR COPIES [CHUNKDB_TABLE]
+
+With the folder of the table that archive_scale has written, DuckDB also reads
+the Parquet files of ChunkDB.
 """
 import csv
+import json
 import os
 import sys
 import time
@@ -53,9 +57,9 @@ def main():
     print(f"DuckDB {duckdb.__version__}: {len(rows) * copies} rows, load {seconds:.1f} s, {size:.1f} MiB")
     total = SPAN * copies
 
-    def window(i, ticks, sensor=None):
+    def window(i, ticks, sensor=None, table="samples"):
         start = i * 7_919_993 % (total - ticks)
-        query = f"SELECT id, sensor, tick, v FROM samples WHERE tick >= {start} AND tick < {start + ticks}"
+        query = f"SELECT id, sensor, tick, v FROM {table} WHERE tick >= {start} AND tick < {start + ticks}"
         if sensor is not None:
             query += f" AND sensor = {sensor}"
         found = []
@@ -73,12 +77,23 @@ def main():
         query = "INSERT INTO samples VALUES " + ", ".join(new)
         return timed(lambda: db.execute(query).fetchall())
 
-    measure("10 s, all sensors", 200, lambda i: window(i, 1_000))
-    measure("1 h, one sensor", 20, lambda i: window(i, 360_000, 3))
-    measure("sum of everything", 5, lambda i: timed(lambda: db.execute("SELECT sum(v) FROM samples").fetchall()))
+    def reads(table):
+        query = f"SELECT sum(v) FROM {table}"
+        measure("10 s, all sensors", 200, lambda i: window(i, 1_000, table=table))
+        measure("1 h, one sensor", 20, lambda i: window(i, 360_000, 3, table))
+        measure("sum of everything", 5, lambda i: timed(lambda: db.execute(query).fetchall()))
+
+    reads("samples")
     measure("correct 1 stored row", 40, correct)
     measure("append 73 rows", 60, append)
     measure("10 s, with pending corrections", 60, lambda i: window(i, 1_000))
+
+    if len(sys.argv) > 4:
+        with open(os.path.join(sys.argv[4], "manifest.json")) as manifest:
+            files = [os.path.join(sys.argv[4], file["path"]) for file in json.load(manifest)["files"]]
+        db.execute(f"CREATE TEMP VIEW chunkdb AS FROM read_parquet({files})")
+        print(f"DuckDB on the {len(files)} Parquet files of ChunkDB")
+        reads("chunkdb")
 
 
 if __name__ == "__main__":

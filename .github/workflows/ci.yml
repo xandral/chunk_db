@@ -19,7 +19,7 @@ jobs:
       - run: cargo clippy --locked --lib --tests -- -D warnings
       - run: cargo test --locked --no-fail-fast --all-targets
       - run: cargo test --locked --doc
-      - run: cargo run --locked --example quickstart && cargo run --locked --example sensor_archive
+      - run: for name in quickstart sensor_archive guide; do cargo run --locked --example $name; done
 
   oldest-rust:
     runs-on: ubuntu-latest
