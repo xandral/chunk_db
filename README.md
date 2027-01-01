@@ -3,9 +3,8 @@
 **Save sensor measurements from a Rust program, correct them when you need to, and
 open them with any tool that reads Parquet.**
 
-ChunkDB is a library, so there is no server to install. It runs inside your program and
-keeps the data in a directory, as ordinary [Parquet](https://parquet.apache.org/) files:
-one for each period of time and group of sensors.
+ChunkDB runs inside your program. It keeps recent changes in a log on disk and
+groups [Parquet](https://parquet.apache.org/) files by time and sensor.
 
 ```mermaid
 flowchart LR
@@ -24,12 +23,11 @@ flowchart LR
 - **Keep what you save.** When a write returns, the data is on disk. If your program
   crashes, it is still there.
 - **Make corrections easy.** Sensors drift and fail. Any row can be changed or deleted.
-- **Keep the data open.** Other programs read the files, even while yours is recording,
-  and never find half of a change.
+- **Keep the data open.** Other programs can read the published files while you record.
 - **Read only what is needed.** A query opens only the files that can contain its answer.
 
-ChunkDB does not replace a database, and only one program at a time can write. For SQL,
-joins and totals over the whole archive, open the same files with [DuckDB](https://duckdb.org).
+One process at a time can open a ChunkDB database. For SQL, joins and totals,
+other programs can read the published files with [DuckDB](https://duckdb.org).
 
 ## Quickstart
 
@@ -42,7 +40,7 @@ arrow = "53"     # tables in memory
 futures = "0.3"  # to wait for a query
 ```
 
-This program saves three measurements and reads them back:
+This program saves three measurements, reads them back and publishes them to Parquet.
 
 ```rust
 use arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
@@ -74,7 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build(),
     )?;
 
-    // Save. When the call returns, the rows are on disk.
+    // Save a small batch to the log on disk. Queries can read it immediately.
     let rows = [(0, "pump", 20.5), (0, "valve", 1.0), (1000, "pump", 21.0)];
     db.insert_buffered("measurements", &batch(&rows)?)?;
 
@@ -93,7 +91,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 pump: 2 values, average 20.75
 ```
 
-Run it again and it finds 4 values: the first two are still there.
+Run it again and it finds four pump readings. This table gives each new row a fresh ID.
+For a large initial import, use `db.insert("measurements", &batch(&rows)?)?` in place
+of `insert_buffered` to write the batch directly to Parquet.
 
 ## Usage
 
@@ -167,8 +167,8 @@ db.compact("measurements")?; // other programs now see the new values
 
 ### Open the archive in Python
 
-`manifest.json` lists the current files. Do not read the whole folder: it also holds
-files that have been replaced, and some rows would count twice.
+Call `compact` to include pending changes. Read the files in `manifest.json` only.
+The folder also holds old versions, so scanning it can count rows twice.
 
 ```python
 import duckdb, json
@@ -191,7 +191,7 @@ have not been tested. Keep a copy of the data, and read the [limits](docs/guide.
 
 - [Guide](docs/guide.md): every feature, and what to do when something goes wrong
 - [Architecture](docs/architecture.md): how it works inside, and why
-- [Benchmarks](benchmarks/README.md): about a third of the space of DuckDB, but slower reads
+- [Benchmarks](benchmarks/README.md) compare storage, imports, corrections and reads by workload.
 - [Changelog](CHANGELOG.md): what changed, and how to upgrade
 
 ## License

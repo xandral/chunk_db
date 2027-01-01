@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build(),
     )?;
 
-    // Save. When the call returns, the rows are on disk.
+    // Save a small batch to the log on disk. Queries can read it immediately.
     let rows = [(0, "pump", 20.5), (0, "valve", 1.0), (1000, "pump", 21.0)];
     db.insert_buffered("measurements", &batch(&rows)?)?;
 

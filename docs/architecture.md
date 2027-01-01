@@ -337,8 +337,9 @@ afterwards.
   a sample, and takes the smallest: a dictionary for values that repeat, differences for
   integers that grow regularly, the plain values otherwise.
 - **Compression.** Snappy.
-- **Bloom filters.** Written for the hash columns, for the programs that use them. ChunkDB
-  does not read them.
+- **Bloom filters.** Other programs can use them to skip blocks in hash columns.
+  ChunkDB does not read them. For text, the writer counts distinct values in each
+  sorted block and sizes the filters for the largest count in the file.
 
 Which conditions let a query skip something:
 
@@ -351,8 +352,21 @@ Which conditions let a query skip something:
 | `neq` | no | no |
 | `a` or `b` | no | no. Only the conditions outside the `or` help |
 
-A block that may hold a correction in waiting is always read, whatever its minimum and
-maximum say.
+When scanning a file, the reader includes any block that may hold a matching
+correction, whatever its minimum and maximum say.
+
+For a range of identifiers or integer primary keys, the reader can skip changes
+outside the range in the buffer. It can also answer directly from the latest
+overlapping correction if it contains every requested identifier in order.
+This second shortcut requires a single file in column group zero for the cell
+being read and a table without extra range or hash dimensions.
+The writer must have verified the integer key against every identifier in the
+first column group of that file version, and the result must still be in cache.
+The reader still applies all the query conditions and selects the requested columns.
+
+Earlier versions accepted changes without the same checks. Both shortcuts skip
+lists that contain changes recovered from the log or added through the low-level
+`PatchLog::record` method. Those lists follow the ordinary read path.
 
 ### Threads and locks
 

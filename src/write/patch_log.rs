@@ -1,6 +1,7 @@
 use arrow::record_batch::RecordBatch;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 
 use super::patch_wal::{PatchWal, WalRecord};
@@ -24,6 +25,9 @@ pub(crate) type PatchMap = HashMap<ChunkKey, Vec<PatchEntry>>;
 pub struct PatchLog {
     /// Held only to change or copy the map, never during disk I/O.
     patches: RwLock<PatchMap>,
+    /// Entries from old WALs or the low-level record API may predate the
+    /// writer's identity and existence checks. Never infer rows from them.
+    unchecked_through: AtomicU64,
     /// Patch appends and explicit clears are synced before publication.
     /// File materialization retires patches in the catalog transaction.
     /// None selects a volatile log for tests and in-memory use.
@@ -53,6 +57,7 @@ impl PatchLog {
     pub fn new() -> Self {
         Self {
             patches: RwLock::new(HashMap::new()),
+            unchecked_through: AtomicU64::new(0),
             wal: None,
         }
     }
@@ -111,6 +116,9 @@ impl PatchLog {
         }
 
         Ok(Self {
+            unchecked_through: AtomicU64::new(
+                map.values().flatten().map(|e| e.tx_id).max().unwrap_or(0),
+            ),
             patches: RwLock::new(map),
             wal: Some(Mutex::new(wal)),
         })
@@ -153,7 +161,15 @@ impl PatchLog {
     }
 
     pub fn record(&self, chunk_key: &[u8], tx_id: u64, op: PatchOp) -> crate::Result<()> {
+        // Publish this bound before making the entry visible under the map lock.
+        self.unchecked_through.fetch_max(tx_id, Ordering::Relaxed);
         self.record_batch(tx_id, vec![(chunk_key.to_vec(), op)])
+    }
+
+    /// Read after copying the snapshot under the map lock. A later raw append
+    /// can only cause a conservative fallback to the ordinary scan.
+    pub(crate) fn unchecked_through(&self) -> u64 {
+        self.unchecked_through.load(Ordering::Relaxed)
     }
 
     /// The transaction is one WAL frame and enters the map under one guard,

@@ -33,6 +33,14 @@ impl From<&ChunkCoordinate> for RowKey {
 }
 
 impl RowKey {
+    /// ID-only cache entries that also prove the on-disk integer primary key
+    /// matched every ID for this file version, including rows outside a query.
+    pub(crate) fn checked_id_key(&self, table: &str) -> Vec<u8> {
+        let mut key = b"checked_ids:".to_vec();
+        key.extend_from_slice(&self.cache_key(table));
+        key
+    }
+
     /// Chunk-cache key for this row cell. Shared by the executor (lookups)
     /// and the write path (invalidation on merge-on-write and split).
     pub fn cache_key(&self, table: &str) -> Vec<u8> {

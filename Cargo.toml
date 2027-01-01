@@ -1,6 +1,6 @@
 [package]
 name = "chunk_db"
-version = "0.1.0"
+version = "0.6.1"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
@@ -75,3 +75,7 @@ required-features = ["duckdb-benchmark"]
 name = "comparison"
 path = "benchmarks/comparison/chunk.rs"
 crate-type = ["cdylib"]
+
+[[example]]
+name = "readme_size"
+path = "benchmarks/comparison/readme_size.rs"

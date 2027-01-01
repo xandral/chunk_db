@@ -2,14 +2,16 @@ use arrow::array::{Array, BooleanArray};
 use arrow::datatypes::Schema;
 use arrow::record_batch::{RecordBatch, RecordBatchReader};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::aggregate::NumericStats;
 use crate::api::database::{hot_buffer_key, patch_key};
 use crate::catalog::{HashRegistry, VersionCatalog};
+use crate::config::table_config::RowIdStrategy;
 use crate::config::TableConfig;
-use crate::partitioning::ColumnGroupMapper;
+use crate::partitioning::{i64_to_ordered_u64, ColumnGroupMapper};
 use crate::query::chunk_merger::{group_chunks_by_row_key, vertical_join, RowKey};
 use crate::query::filter::{CompositeFilter, Filter, FilterOp, FilterValue};
 use crate::query::pruning::prune_snapshot;
@@ -21,6 +23,58 @@ use crate::write::patch_log::{PatchEntry, PatchMap};
 use crate::write::{apply_patches, PatchLog, PatchOp};
 use crate::{ChunkDbError, Result};
 
+fn affected_ids(entry: &PatchEntry) -> Result<&[u64]> {
+    match &entry.op {
+        PatchOp::Insert(rows) | PatchOp::Update(rows) => row_ids(rows),
+        PatchOp::Delete(ids) => Ok(ids),
+    }
+}
+
+fn relevant_patches(
+    entries: &[PatchEntry],
+    (lo, hi): (u64, u64),
+) -> Result<Cow<'_, [PatchEntry]>> {
+    // Broad predicates often touch every entry. Only copy after a miss.
+    let mut selected = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if !affected_ids(entry)?.iter().any(|&id| lo <= id && id <= hi) {
+            selected.get_or_insert_with(|| entries[..index].to_vec());
+        } else if let Some(kept) = &mut selected {
+            kept.push(entry.clone());
+        }
+    }
+    Ok(selected.map_or(Cow::Borrowed(entries), Cow::Owned))
+}
+
+/// The newest overlapping change may contain the entire requested interval.
+/// Require a contiguous run of IDs. A gap, a delete or a partial overwrite
+/// falls back to the ordinary scan. Never cache this partial result.
+fn covering_update(entries: &[PatchEntry], (lo, hi): (u64, u64)) -> Result<Option<RecordBatch>> {
+    for entry in entries.iter().rev() {
+        let ids = affected_ids(entry)?;
+        let Some(start) = ids.iter().position(|&id| lo <= id && id <= hi) else {
+            continue;
+        };
+        let PatchOp::Update(rows) = &entry.op else {
+            break;
+        };
+        // Check before adding one, including for a range ending at u64::MAX.
+        if hi - lo >= (ids.len() - start) as u64 {
+            break;
+        }
+        let count = (hi - lo) as usize + 1;
+        if ids[start..start + count]
+            .iter()
+            .enumerate()
+            .all(|(i, &id)| id == lo + i as u64)
+        {
+            return Ok(Some(rows.slice(start, count)));
+        }
+        break;
+    }
+    Ok(None)
+}
+
 /// Reads one table as of the instant when the executor was created. Later
 /// writes and GC neither change its rows nor wait for it.
 pub struct DirectExecutor {
@@ -30,6 +84,7 @@ pub struct DirectExecutor {
     /// Holding this list also keeps its files on disk.
     chunks: Arc<[ChunkInfo]>,
     patches: PatchMap,
+    unchecked_through: u64,
     hash_registries: Arc<Vec<HashRegistry>>,
     column_mapper: Arc<ColumnGroupMapper>,
     base_path: PathBuf,
@@ -56,6 +111,7 @@ impl DirectExecutor {
             _catalog: catalog,
             chunks,
             patches,
+            unchecked_through: patch_log.unchecked_through(),
             hash_registries,
             column_mapper,
             base_path,
@@ -132,6 +188,15 @@ impl DirectExecutor {
         // The snapshot includes either buffered rows or their materialized
         // versions. Buffered IDs were checked against all live rows on write.
         if let Some(hot) = self.patches.get(&hot_buffer_key(&self.config.name)) {
+            // Only immutable row IDs can be used before merging corrections.
+            // Retain every operation touching a candidate, in snapshot order.
+            let selected;
+            let hot = if let Some(bounds) = self.id_bounds(hot, &mandatory) {
+                selected = relevant_patches(hot, bounds)?;
+                selected.as_ref()
+            } else {
+                hot.as_slice()
+            };
             let mut inserts = Vec::with_capacity(hot.len());
             for entry in hot {
                 if let PatchOp::Insert(batch) = &entry.op {
@@ -160,6 +225,39 @@ impl DirectExecutor {
         self.execute(&[], Some(composite), projection).await
     }
 
+    /// Conservative inclusive bounds from mandatory, validated predicates.
+    /// String and composite identities do not preserve order.
+    fn id_bounds(&self, entries: &[PatchEntry], filters: &[Filter]) -> Option<(u64, u64)> {
+        // Patch lists are ordered by transaction, including during WAL replay.
+        if entries.first()?.tx_id <= self.unchecked_through {
+            return None;
+        }
+        let mut lo = 0;
+        let mut hi = u64::MAX;
+        for f in filters {
+            let value = match (&self.config.row_id_strategy, &f.value) {
+                (_, FilterValue::UInt(v)) if f.column == "__row_id" => *v,
+                (RowIdStrategy::SingleColumn(key), FilterValue::Int(v)) if key == &f.column => {
+                    i64_to_ordered_u64(*v)
+                }
+                (RowIdStrategy::SingleColumn(key), FilterValue::UInt(v)) if key == &f.column => *v,
+                _ => continue,
+            };
+            match f.op {
+                FilterOp::Eq => {
+                    lo = lo.max(value);
+                    hi = hi.min(value);
+                }
+                FilterOp::GtEq => lo = lo.max(value),
+                FilterOp::LtEq => hi = hi.min(value),
+                FilterOp::Gt => lo = lo.max(value.checked_add(1)?),
+                FilterOp::Lt => hi = hi.min(value.checked_sub(1)?),
+                FilterOp::NotEq => {}
+            }
+        }
+        (lo <= hi && (lo != 0 || hi != u64::MAX)).then_some((lo, hi))
+    }
+
     fn scan_row_key(
         &self,
         row_key: &RowKey,
@@ -179,6 +277,24 @@ impl DirectExecutor {
         if let Some((key, source)) = &cached {
             if let Some(batch) = self.chunk_cache.get(key, source) {
                 return Ok(batch);
+            }
+        }
+        // The proof covers one file only. Never bypass a join or assume that
+        // patches for other hash/range cells belong to this one.
+        let grid = &self.config.partitioning;
+        let verified_bounds = self.id_bounds(patches, filters).filter(|_| {
+            let [chunk] = chunks else { return false };
+            chunk.coord.col_group == 0
+                && grid.range_dimensions.is_empty()
+                && grid.hash_dimensions.is_empty()
+                && self
+                    .chunk_cache
+                    .get(&row_key.checked_id_key(&self.config.name), &[chunk.version])
+                    .is_some()
+        });
+        if let Some(bounds) = verified_bounds {
+            if let Some(rows) = covering_update(patches, bounds)? {
+                return crate::write::patch_apply::project_batch(&rows, &self.schema);
             }
         }
         let updated = self.matching_updates(patches, filters)?;

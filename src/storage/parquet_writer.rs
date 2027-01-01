@@ -1,6 +1,6 @@
 use crate::config::TableConfig;
 use crate::Result;
-use arrow::array::{ArrayRef, ArrowPrimitiveType, AsArray, RecordBatch};
+use arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, RecordBatch};
 use arrow::compute::{lexsort_to_indices, take, SortColumn};
 use arrow::datatypes::*;
 use parquet::arrow::ArrowWriter;
@@ -51,10 +51,8 @@ pub fn write_table_parquet<P: AsRef<Path>>(
     // them, and one filter per group outweighed the encoded IDs.
     for dimension in &config.partitioning.hash_dimensions {
         let name = dimension.column.as_str();
-        if schema.index_of(name).is_ok() {
-            // The number of distinct keys cannot exceed the physical row
-            // group. A fixed default budget dominated small adaptive leaves.
-            let ndv = batch.num_rows().min(configured_limit).max(1) as u64;
+        if let Some(column) = sorted.column_by_name(name) {
+            let ndv = bloom_filter_ndv(column.as_ref(), configured_limit);
             properties = properties
                 .set_column_bloom_filter_enabled(ColumnPath::from(name), true)
                 .set_column_bloom_filter_ndv(ColumnPath::from(name), ndv);
@@ -77,6 +75,29 @@ pub fn write_table_parquet<P: AsRef<Path>>(
     #[cfg(test)]
     crate::write::crash_tests::stop_at("first_file");
     Ok(())
+}
+
+/// Parquet uses one distinct-value estimate per column for the entire file.
+/// Size string filters for the most diverse row group after sorting.
+fn bloom_filter_ndv(column: &dyn Array, group_rows: usize) -> u64 {
+    let cap = column.len().min(group_rows).max(1);
+    let Some(strings) = column.as_string_opt::<i32>() else {
+        return cap as u64;
+    };
+
+    let mut keys = strings.iter();
+    let mut distinct = HashSet::<&str>::new();
+    let mut largest = 1; // Empty and all-null columns still need a positive estimate.
+    for _ in 0..column.len().div_ceil(group_rows) {
+        distinct.clear();
+        // Nulls occupy a row in the group but do not enter a Bloom filter.
+        distinct.extend(keys.by_ref().take(group_rows).flatten());
+        largest = largest.max(distinct.len());
+        if largest == cap {
+            break;
+        }
+    }
+    largest as u64
 }
 
 /// The encoding for a numeric column when a dictionary would be larger.
@@ -266,6 +287,64 @@ mod tests {
     use arrow::array::*;
     use parquet::file::reader::{FileReader, SerializedFileReader};
     use std::sync::Arc;
+
+    #[test]
+    fn bloom_estimate_counts_non_null_keys_within_physical_groups() {
+        let keys = StringArray::from(vec![Some("a"), None, None, Some("b"), Some("c")]);
+        // The final partial group has more distinct keys than the first.
+        assert_eq!(bloom_filter_ndv(&keys, 3), 2);
+        assert_eq!(bloom_filter_ndv(&keys, 5), 3);
+        assert_eq!(bloom_filter_ndv(&StringArray::from(vec!["a"; 9]), 4), 1);
+        assert_eq!(bloom_filter_ndv(&StringArray::new_null(9), 4), 1);
+        assert_eq!(bloom_filter_ndv(&StringArray::new_null(0), 4), 1);
+
+        let numbers = Int64Array::from(vec![7; 5]);
+        assert_eq!(bloom_filter_ndv(&numbers, 3), 3);
+        assert_eq!(bloom_filter_ndv(&numbers, 8), 5);
+    }
+
+    #[test]
+    fn bloom_filters_follow_sorted_groups_and_contain_every_sensor() {
+        use parquet::file::properties::ReaderProperties;
+        use parquet::file::serialized_reader::ReadOptionsBuilder;
+
+        // Each group has 256 distinct sensors before sorting and 64 afterwards.
+        let sensors = StringArray::from_iter_values((0..1024).map(|i| format!("{:03}", i % 256)));
+        let batch = RecordBatch::try_from_iter([
+            ("sensor", Arc::new(sensors) as ArrayRef),
+            ("id", Arc::new(Int64Array::from_iter_values(0..1024))),
+        ])
+        .unwrap();
+        let config = crate::TableBuilder::new("t", "unused")
+            .add_column("sensor", "Utf8", false)
+            .add_column("id", "Int64", false)
+            .add_hash_dimension("sensor", 1)
+            .add_hash_dimension("id", 1)
+            .max_cell_rows(256)
+            .build();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.parquet");
+        write_table_parquet(&path, &batch, &config).unwrap();
+
+        let props = ReaderProperties::builder()
+            .set_read_bloom_filter(true)
+            .build();
+        let options = ReadOptionsBuilder::new()
+            .with_reader_properties(props)
+            .build();
+        let reader =
+            SerializedFileReader::new_with_options(File::open(path).unwrap(), options).unwrap();
+        assert_eq!(reader.num_row_groups(), 4);
+        for i in 0..4 {
+            let group = reader.get_row_group(i).unwrap();
+            let size = |j| group.metadata().column(j).bloom_filter_length().unwrap();
+            assert!(size(0) < size(1));
+            let filter = group.get_column_bloom_filter(0).unwrap();
+            for key in i * 64..(i + 1) * 64 {
+                assert!(filter.check(&format!("{key:03}").as_str()));
+            }
+        }
+    }
 
     /// Pseudo-random but fixed, so a failure can be repeated.
     fn noise(n: i64) -> impl Iterator<Item = i64> {

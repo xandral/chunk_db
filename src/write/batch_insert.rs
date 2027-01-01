@@ -437,10 +437,9 @@ impl BatchInserter {
             }
         }
         let tx_id = self.catalog.next_transaction_id()?;
-        self.patch_log.record(
-            &hot_buffer_key(&self.config.name),
+        self.patch_log.record_batch(
             tx_id,
-            PatchOp::Insert(prepared),
+            vec![(hot_buffer_key(&self.config.name), PatchOp::Insert(prepared))],
         )?;
         if let Some(floor) = floor {
             self.catalog.observe_buffered_row_ids(floor);
@@ -658,7 +657,7 @@ impl BatchInserter {
                 previous = Some(cell);
             }
             let path = chunk_path(&self.base_path, table, &coord, version);
-            for batch in id_reader(std::fs::File::open(path)?)? {
+            for batch in id_reader(std::fs::File::open(path)?, None)? {
                 for &id in batch_ids(&batch?)? {
                     if router.route(id) != cell {
                         return Err(ChunkDbError::Serialization(format!(
@@ -713,16 +712,40 @@ impl BatchInserter {
             };
             let path = chunk_path(&self.base_path, table, &coord, version);
             let file = std::fs::File::open(&path)?;
+            let row_key = RowKey::from(&coord);
             let mut key = b"ids:".to_vec();
-            key.extend_from_slice(&RowKey::from(&coord).cache_key(table));
-            let stored = if let Some(batch) = self.chunk_cache.get(&key, &[version]) {
+            key.extend_from_slice(&row_key.cache_key(table));
+            let checked = row_key.checked_id_key(table);
+            let cached = self
+                .chunk_cache
+                .get(&checked, &[version])
+                .or_else(|| self.chunk_cache.get(&key, &[version]));
+            let stored = if let Some(batch) = cached {
                 batch
             } else {
-                let batches = id_reader(file)?.collect::<std::result::Result<Vec<_>, _>>()?;
+                // Older files could contain an explicit ID unrelated to the
+                // key. Check both columns once, retaining only the ID column.
+                let grid = &self.config.partitioning;
+                let pk = match &self.config.row_id_strategy {
+                    RowIdStrategy::SingleColumn(name)
+                        if grid.range_dimensions.is_empty() && grid.hash_dimensions.is_empty() =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                };
+                // A damaged optional column must not prevent ID-only validation.
+                let (batches, verified) = match self.read_ids(file, pk) {
+                    Err(_) if pk.is_some() => self.read_ids(std::fs::File::open(&path)?, None)?,
+                    result => result?,
+                };
                 let Some(first) = batches.first() else {
                     continue;
                 };
                 let batch = arrow::compute::concat_batches(&first.schema(), &batches)?;
+                if verified {
+                    key = checked;
+                }
                 self.chunk_cache.put(key, vec![version], batch.clone());
                 batch
             };
@@ -738,6 +761,28 @@ impl BatchInserter {
             }
         }
         Ok(actual)
+    }
+
+    /// Discard the optional primary key after checking each batch. Only the
+    /// IDs need to survive until the reader has finished scanning the file.
+    fn read_ids(
+        &self,
+        file: std::fs::File,
+        pk: Option<&str>,
+    ) -> Result<(Vec<RecordBatch>, bool)> {
+        let mut verified = pk.is_some();
+        let mut batches = Vec::new();
+        for batch in id_reader(file, pk.map(|name| (name, self.chunk_cache.as_ref())))? {
+            let batch = batch?;
+            if verified {
+                verified = pk
+                    .and_then(|name| batch.column_by_name(name))
+                    .is_some_and(|col| col.null_count() == 0)
+                    && self.get_or_generate_row_ids(&batch, false)? == batch_ids(&batch)?;
+            }
+            batches.push(batch.project(&[batch.schema().index_of("__row_id")?])?);
+        }
+        Ok((batches, verified))
     }
 
     /// Write the buffered rows to the files, with every pending change that
@@ -1630,10 +1675,18 @@ fn append_rows(stored: RecordBatch, new: RecordBatch, replace: bool) -> Result<R
     Ok(arrow::compute::concat_batches(&stored.schema(), &[stored, new])?)
 }
 
-fn id_reader(file: std::fs::File) -> Result<ParquetRecordBatchReader> {
+fn id_reader(
+    file: std::fs::File,
+    check: Option<(&str, &ChunkCache)>,
+) -> Result<ParquetRecordBatchReader> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let id = builder.schema().index_of("__row_id")?;
-    let mask = ProjectionMask::roots(builder.parquet_schema(), [id]);
+    let source = check
+        .filter(|(_, cache)| cache.can_hold_ids(builder.metadata().file_metadata().num_rows()))
+        .and_then(|(name, _)| builder.schema().index_of(name).ok())
+        .filter(|&i| i != id && builder.schema().field(i).data_type().is_integer());
+    let columns = std::iter::once(id).chain(source);
+    let mask = ProjectionMask::roots(builder.parquet_schema(), columns);
     Ok(builder.with_projection(mask).build()?)
 }
 

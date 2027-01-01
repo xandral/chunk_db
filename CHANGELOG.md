@@ -1,7 +1,17 @@
 # Changelog
 
 These versions are stages of development. The library has not been published on
-crates.io yet, and `Cargo.toml` still says 0.1.0.
+crates.io yet.
+
+## Unreleased
+
+- New Parquet files use smaller Bloom filters for text hash columns with few
+  different values. Existing files keep their filters until rewritten.
+- Queries on a row identifier or an integer primary key can skip unrelated changes
+  in the buffer. A correction that covers the whole request can also answer the
+  query directly when the stored identifiers have been verified.
+- The Cargo package version now matches the documented 0.6.1 release. These changes
+  keep database format 2 and require no migration from 0.6.1.
 
 ## Upgrading a database
 

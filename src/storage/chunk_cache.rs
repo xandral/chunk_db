@@ -28,6 +28,12 @@ pub struct ChunkCache {
 }
 
 impl ChunkCache {
+    /// Skip optional key verification when the IDs alone cannot fit in cache.
+    pub(crate) fn can_hold_ids(&self, rows: i64) -> bool {
+        self.max_entries > 0
+            && usize::try_from(rows).is_ok_and(|n| n <= self.max_bytes / size_of::<u64>())
+    }
+
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             state: Mutex::default(),

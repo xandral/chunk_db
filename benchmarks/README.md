@@ -1,28 +1,37 @@
 # Benchmarks
 
-What ChunkDB can do today, next to DuckDB, and how to measure it again.
+Comparisons with DuckDB and how to repeat them.
 
 [Results](#results) · [Repeat them](#repeat-them) ·
 [Add SQLite and PostgreSQL](#add-sqlite-and-postgresql) ·
 [Try different grids](#try-different-grids) · [Experiments](#experiments)
 
-**In short:** ChunkDB takes about a third of the space, saves new rows a little faster and
-keeps the files open to other programs. A DuckDB database corrects and reads faster, above
-all long periods and totals. On the files of ChunkDB the two complete each other: ChunkDB is
-faster on short periods, DuckDB on totals.
+In the test with 25.2 million rows of integers, ChunkDB used less space and took
+less time to append 73 rows. DuckDB loaded the full archive faster and took less
+time to correct a stored row, read an hour or sum the archive. The results depend
+on the columns, the keys and the work included in each measurement.
 
 ## Results
 
-Measured on 29 December 2026 on a Mac laptop: two threads, data already in memory,
-every commit synced to the disk, DuckDB 2.0.1. The data are the readings of 17
-sensors of a [hydraulic test rig](https://doi.org/10.24432/C5CW21), repeated until
-the archive is large enough. "Before" is the code that preceded release 0.6, measured
-the day before.
+The results for ChunkDB 0.6.1 and DuckDB 2.0.1 were measured on 29 December 2026
+on a Mac laptop with two threads per engine. The data fit in memory. Both engines
+synced each commit to disk. “Before” refers to the code that preceded release 0.6,
+measured the day before. The readings come from 17 sensors on a
+[hydraulic test rig](https://doi.org/10.24432/C5CW21).
 
 ### An archive of 25.2 million rows
 
-Medians. A range covers repeated runs. The size counts everything, also the catalog and
-the log. The programs compare every answer with the original data, row by row.
+The test repeats the same 24 one-minute cycles 24 times, shifting the timestamps
+and IDs to make 25,159,680 rows. Each input row has four 64-bit integers called
+`id`, `sensor`, `tick` (hundredths of a second) and `v` (millionths of a unit).
+ChunkDB uses `id` as its primary key and divides the files into periods of 65,536
+ticks and groups of eight sensor numbers. DuckDB uses a persistent table without
+a primary key. The [quickstart](../README.md#quickstart) uses sensor names, floating-point
+values and generated IDs.
+
+Times for repeated operations are medians. Ranges cover separate runs. Sizes include
+the catalog and log after the initial import, once ChunkDB has removed old files
+and DuckDB has run a checkpoint. They exclude later corrections and appends.
 
 | | Before | ChunkDB 0.6.1 | DuckDB |
 |---|---:|---:|---:|
@@ -35,9 +44,23 @@ the log. The programs compare every answer with the original data, row by row.
 | Sum everything | 292 ms | 157–177 ms | **6.2–6.6 ms** |
 | Import | 17.6 s | 14 s | **3.4 s** |
 
+- **To import the archive**, ChunkDB builds Arrow batches from rows in memory and calls
+  `insert`. Its timer excludes CSV parsing and garbage collection. DuckDB reads
+  and sorts each copy of the CSV and runs a checkpoint inside the timer.
+- **To append 73 rows**, ChunkDB receives a prepared batch through `insert_buffered` and
+  saves it to the log. Writing it to Parquet comes later. DuckDB runs one SQL
+  `INSERT` with 73 rows.
+- **To correct one row**, ChunkDB receives a prepared replacement through `update_rows`.
+  DuckDB runs `UPDATE samples SET v = v + 1 WHERE id = ?`.
+- **Both programs check each returned row and the sum** against the input.
+  The sum runs before the writes. The 60 final windows cover only one correction
+  and end before the appended rows. The current programs also check all 40
+  corrections, all 4,380 appends and the final row count after timing stops.
+
 ### DuckDB on the files of ChunkDB
 
-The same archive, when DuckDB reads the Parquet files of ChunkDB instead of its own.
+DuckDB reads the 159 Parquet files listed in ChunkDB's manifest for the same archive.
+Pending changes are still in ChunkDB's log and are absent from this comparison.
 
 | | ChunkDB | DuckDB |
 |---|---:|---:|
@@ -45,14 +68,15 @@ The same archive, when DuckDB reads the Parquet files of ChunkDB instead of its 
 | Read 1 hour of one sensor | **38–39 ms** | 60–61 ms |
 | Sum everything | 157–177 ms | **65–66 ms** |
 
-For a short period DuckDB looks into all the 159 files, while ChunkDB already knows which
-ones to open.
+For a short period the DuckDB query starts with all 159 files. ChunkDB uses the
+time bounds to choose which ones to open.
 
 ### Recording, correcting and reading together
 
-One million rows. For 30 seconds a program records measurements and corrects the
-latest ones, while others read 40 times per second. Times include the wait in the
-queue. The ranges go from the best to the worst trial.
+Both engines use `id` as the primary key and start with 1,048,320 rows. For 30 seconds
+one writer adds 728 measurements per second in ten batches and corrects eight recent
+rows every half second. One reader makes 40 requests per second. Times include the
+wait in the queue. Ranges cover the best and worst trials.
 
 | | Before | ChunkDB 0.6.1 | DuckDB |
 |---|---:|---:|---:|
@@ -60,19 +84,45 @@ queue. The ranges go from the best to the worst trial.
 | Reads slower than 50 ms | 10–11% | 0–0.1% | 0.2–0.4% |
 | Correction, median | 85–91 ms | 9–10 ms | 11–12 ms |
 
+These corrections affect rows still in ChunkDB's buffer. The program checks every
+row before the stream, after it and after maintenance and reopening. The times above
+exclude final maintenance, which includes compaction and garbage collection for
+ChunkDB and a checkpoint for DuckDB.
+
 ### How to read them
 
-- **A DuckDB database reads faster**, above all long periods. Its totals are 25 times
-  faster.
-- **The size depends on the data.** These sensors have few distinct values, which
-  compress well. One million rows take 2.4 MiB, against 6.3 of DuckDB.
-- **They change a little from day to day.** On 28 December, with the same programs, 95% of
-  the reads of the last table ended within 13–19 ms for ChunkDB and 12–16 for DuckDB.
-- **A primary key makes a DuckDB file much larger**: 42 MiB for the same million
-  rows, nearly all of it index. The first table has no key. The second has one,
-  and gives the same times without it.
-- **Not measured:** archives larger than memory, more than 25 million rows, runs
-  of several days, other machines.
+- **Space depends on the data and the keys.** The 53 MiB and 144 MiB figures apply
+  to the repeated integer data above. In a separate comparison on about a million
+  rows, ChunkDB used 2.4 MiB. DuckDB used 6.3 MiB without a primary key and 42 MiB
+  with one. The index accounts for most of the difference.
+- **The size of a correction matters.** The archive test changes one stored row.
+  The live test changes eight recent rows in one call. Neither measures the cost of
+  correcting a whole day of readings.
+- **Times vary.** On 28 December, with the same programs, 95% of the live reads
+  ended within 13–19 ms for ChunkDB and 12–16 ms for DuckDB.
+- These trials cover one machine, archives that fit in memory and short runs.
+
+### Space with the quickstart table
+
+On 1 January 2027, we loaded the same 25,159,680 measurements into the
+[quickstart table](../README.md#quickstart). Time is in milliseconds, sensors
+have text names, and values are double precision. ChunkDB generates row IDs and
+partitions by hour and four groups of sensors. DuckDB stores the three application
+columns without an extra ID or primary key.
+
+| Database | Inserts | Threads | Total MiB | Of which Bloom filters, MiB |
+|---|---:|---:|---:|---:|
+| ChunkDB at `22cbd42` | 24 | 2 | 67.92 | 24.45 |
+| ChunkDB with filters sized by distinct names | 24 | 2 | 43.61 | 0.14 |
+| DuckDB 2.0.1 | 24 | 2 | 108.26 | — |
+| DuckDB 2.0.1 | 1 | 1 | 100.01 | — |
+
+These are logical file sizes after garbage collection or checkpoint and close.
+The programs check all three fields and the number of occurrences of every
+measurement in the published Parquet files and the reopened DuckDB tables.
+The two DuckDB runs change both the number of inserts and the thread count.
+The repeated input compresses well. Other layouts and less repetitive values
+can give different ratios. This test measures space only.
 
 ## Repeat them
 
@@ -83,20 +133,27 @@ data:
 ```sh
 d=$(mktemp -d)
 python3 -m venv "$d/venv"
-"$d/venv/bin/pip" install duckdb==2.0.1 pyarrow
+"$d/venv/bin/pip" install duckdb==2.0.1 pyarrow numpy
 export RAYON_NUM_THREADS=2
-cargo build --locked --release --example comparison --example archive_scale
+cargo build --locked --release --example comparison --example archive_scale --example readme_size
 curl -fL 'https://archive.ics.uci.edu/static/public/447/condition+monitoring+of+hydraulic+systems.zip' -o "$d/uci.zip"
 "$d/venv/bin/python" benchmarks/comparison/run.py prepare "$d/uci.zip" "$d/input"
 ```
 
-**The archive of 25.2 million rows** is made of 24 copies of the input. The two programs
-compare every answer with the input, row by row:
+**The integer archive of 25.2 million rows** uses 24 copies of the input.
 
 ```sh
 target/release/examples/archive_scale "$d/input/24-base.csv" "$d/chunkdb" 24
 "$d/venv/bin/python" benchmarks/comparison/scale.py "$d/input/24-base.csv" "$d/duckdb" 24 \
     "$d/chunkdb/samples"
+```
+
+**Space with the quickstart table** uses the same input and a new directory.
+The Python driver runs the Rust writer, checks its files, and runs both DuckDB
+loads. It measures the version of ChunkDB in the checkout.
+
+```sh
+"$d/venv/bin/python" benchmarks/comparison/readme_size.py "$d/input/24-base.csv" "$d/sizes"
 ```
 
 **Recording, correcting and reading** takes about nine minutes, and compares SQLite
@@ -107,7 +164,7 @@ and the adaptive grid too. On Linux the library is `libcomparison.so`:
     --library target/release/examples/libcomparison.dylib --output "$d/live"
 ```
 
-The table above comes from its `immediate` mode. DuckDB syncs in its `FULL` mode, which on
+The live results come from its `immediate` mode. DuckDB syncs in its `FULL` mode, which on
 macOS is as strict as ChunkDB. SQLite appears twice: `sqlite` with its usual sync, which on
 macOS is weaker, and `sqlite_sync` with the strict one.
 

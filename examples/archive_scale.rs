@@ -21,9 +21,12 @@ use futures::executor::block_on;
 
 const TABLE: &str = "samples";
 const COLUMNS: [&str; 4] = ["id", "sensor", "tick", "v"];
-/// Hundredths of a second in one copy, and in one file.
+/// Hundredths of a second in one copy and in one time partition, respectively.
 const SPAN: i64 = 144_000;
 const FILE_TICKS: u64 = 65_536;
+const CORRECTIONS: i64 = 40;
+const APPENDS: i64 = 60;
+const BATCH_ROWS: usize = 73;
 
 /// The rows of the trace, moved to the given copy.
 fn batch(rows: &[[i64; 4]], copy: i64, with_row_id: bool) -> RecordBatch {
@@ -74,6 +77,38 @@ fn sorted(batches: &[RecordBatch]) -> Vec<[i64; 4]> {
     }
     found.sort_unstable();
     found
+}
+
+/// The timed windows can miss a corrected row and always stop before the new rows.
+/// Check each affected tick against the trace, then the entire appended suffix.
+fn verify_writes(db: &ChunkDb, rows: &[[i64; 4]], copies: i64, corrected: &HashSet<i64>) {
+    assert_eq!(corrected.len(), CORRECTIONS as usize);
+    for &id in corrected {
+        let tick = id / 32;
+        let query = db
+            .select(&COLUMNS)
+            .from(TABLE)
+            .filter(Filter::eq("tick", tick));
+        let found = block_on(query.execute()).unwrap();
+        let want = expected(rows, corrected, tick, 1, None);
+        assert!(want.iter().any(|row| row[0] == id), "unknown ID {id}");
+        assert_eq!(sorted(&found), want, "wrong correction at ID {id}");
+    }
+
+    let total = SPAN * copies;
+    let added = APPENDS as usize * BATCH_ROWS;
+    let query = db
+        .select(&COLUMNS)
+        .from(TABLE)
+        .filter(Filter::gte("tick", total));
+    let found = sorted(&block_on(query.execute()).unwrap());
+    assert_eq!(found.len(), added, "wrong number of appended rows");
+    for (row, &[id, sensor, tick, v]) in found.iter().zip(&rows[..added]) {
+        assert_eq!(*row, [id + total * 32, sensor, tick + total, v]);
+    }
+    let count = block_on(db.select_all(TABLE).count()).unwrap();
+    assert_eq!(count, rows.len() as i64 * copies + added as i64);
+    println!("  verified {CORRECTIONS} corrections, {added} appended rows, {count} rows in total");
 }
 
 /// The size of a file, or of everything in a directory.
@@ -176,7 +211,7 @@ fn main() {
         assert_eq!(found, sum);
         time
     });
-    measure("correct 1 stored row", 40, |i| {
+    measure("correct 1 stored row", CORRECTIONS, |i| {
         let mut row = rows[(i as usize * 26_007) % rows.len()];
         let copy = i * 7 % copies;
         corrected.borrow_mut().insert(row[0] + copy * SPAN * 32);
@@ -184,12 +219,13 @@ fn main() {
         let row = batch(&[row], copy, true);
         timed(|| db.update_rows(TABLE, &row).unwrap()).0
     });
-    measure("append 73 rows", 60, |i| {
-        let start = i as usize * 73;
-        let new = batch(&rows[start..start + 73], copies, false);
+    measure("append 73 rows", APPENDS, |i| {
+        let start = i as usize * BATCH_ROWS;
+        let new = batch(&rows[start..start + BATCH_ROWS], copies, false);
         timed(|| db.insert_buffered(TABLE, &new).unwrap()).0
     });
     measure("10 s, with pending corrections", 60, |i| {
         window(i, 1_000, None)
     });
+    verify_writes(&db, &rows, copies, &corrected.borrow());
 }

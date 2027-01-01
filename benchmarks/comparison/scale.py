@@ -18,6 +18,9 @@ import pyarrow.compute as pc
 
 SPAN = 144_000
 NAMES = ["id", "sensor", "tick", "v"]
+CORRECTIONS = 40
+APPENDS = 60
+BATCH_ROWS = 73
 
 
 def timed(operation):
@@ -49,6 +52,8 @@ def expected(trace, ticks, corrected, start, end, sensor):
 
 
 def main():
+    if not __debug__:
+        sys.exit("enable Python assertions to check the benchmark results")
     source, work, copies = sys.argv[1], sys.argv[2], int(sys.argv[3])
     if copies < 3:
         sys.exit("one hour does not fit in fewer than three copies")
@@ -107,9 +112,34 @@ def main():
         return timed(lambda: db.execute("UPDATE samples SET v = v + 1 WHERE id = ?", [key]).fetchall())
 
     def append(i):
-        new = (f"({a + total * 32}, {s}, {t + total}, {v})" for a, s, t, v in rows[i * 73 : i * 73 + 73])
+        start = i * BATCH_ROWS
+        new = (f"({a + total * 32}, {s}, {t + total}, {v})"
+               for a, s, t, v in rows[start : start + BATCH_ROWS])
         query = "INSERT INTO samples VALUES " + ", ".join(new)
         return timed(lambda: db.execute(query).fetchall())
+
+    def verify_writes():
+        # Check the live table only. The external Parquet files still hold the initial rows.
+        assert len(corrected) == CORRECTIONS
+        for key in corrected:
+            tick = key // 32
+            found = db.sql(
+                "SELECT id, sensor, tick, v FROM samples WHERE tick = ? ORDER BY id",
+                params=[tick],
+            ).to_arrow_table()
+            want = expected(trace, trace_ticks, corrected, tick, tick + 1, None)
+            assert key in want["id"].to_pylist(), f"unknown ID {key}"
+            assert found.equals(want), f"wrong correction at ID {key}"
+
+        added = APPENDS * BATCH_ROWS
+        found = db.execute("SELECT id, sensor, tick, v FROM samples WHERE tick >= ? ORDER BY id",
+                           [total]).fetchall()
+        assert len(found) == added, "wrong number of appended rows"
+        for row, (key, sensor, tick, v) in zip(found, rows[:added], strict=True):
+            assert row == (key + total * 32, sensor, tick + total, v), row
+        count = db.execute("SELECT count(*) FROM samples").fetchone()[0]
+        assert count == len(rows) * copies + added, f"wrong row count {count}"
+        print(f"  verified {CORRECTIONS} corrections, {added} appended rows, {count} rows in total")
 
     def reads(table):
         measure("10 s, all sensors", 200, lambda i: window(i, 1_000, table=table))
@@ -117,8 +147,8 @@ def main():
         measure("sum of everything", 5, lambda i: total_of(table))
 
     reads("samples")
-    measure("correct 1 stored row", 40, correct)
-    measure("append 73 rows", 60, append)
+    measure("correct 1 stored row", CORRECTIONS, correct)
+    measure("append 73 rows", APPENDS, append)
     measure("10 s, with pending corrections", 60, lambda i: window(i, 1_000))
 
     if len(sys.argv) > 4:
@@ -127,6 +157,8 @@ def main():
         db.execute(f"CREATE TEMP VIEW chunkdb AS FROM read_parquet({files})")
         print(f"DuckDB on the {len(files)} Parquet files of ChunkDB")
         reads("chunkdb")
+
+    verify_writes()
 
 
 if __name__ == "__main__":

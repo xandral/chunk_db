@@ -128,8 +128,9 @@ Until they reach the Parquet files, the rows are in a log that is read again whe
 database is opened. So nothing is lost if your program ends without calling `close`.
 
 - Give all the columns of the table, in any order.
-- A small write takes 5 to 9 ms on a laptop, with one row or with ten thousand: it is
-  the time to reach the disk. Save together the rows that you have together.
+- Each call to `insert_buffered` or `update_rows` syncs the log once for the whole
+  batch. If several rows are ready together, send them in one call. The stream
+  buffer controls when Parquet files are written. It still syncs each batch.
 - A call is saved whole or not at all.
 
 The README shows [a program that records](../README.md#record-a-machine).
